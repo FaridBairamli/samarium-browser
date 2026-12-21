@@ -395,6 +395,6 @@ mod tests {
         assert!(!blocker.should_block("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
         assert!(!blocker.should_block("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"));
         assert!(!blocker.should_block("https://www.instagram.com/"));
-        assert!(!blocker.should_block("https://github.com/FaridBairamli/aether-browser"));
+        assert!(!blocker.should_block("https://github.com/FaridBairamli/samarium-browser"));
     }
 }

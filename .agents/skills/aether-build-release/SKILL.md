@@ -57,4 +57,4 @@ Invoke-RestMethod -Uri "http://127.0.0.1:47777/health" -TimeoutSec 5
 
 When (and only when) the user explicitly says **"push"**:
 1. Run `git push origin main --tags` (or `git push origin main` if no new tag). If `git` is not in `PATH`, use `C:\Users\Farid\AppData\Local\MinGit\cmd\git.exe`.
-2. If publishing a versioned release (or performing GitHub web actions like renaming the repo or creating a Release), stage `Samarium-X.Y.Z-win64.zip` into `<ArtifactDir>/browser_sandbox/uploads/Samarium-X.Y.Z-win64.zip` and use the **built-in browser subagent** to publish a new GitHub Release at `https://github.com/FaridBairamli/aether-browser/releases/new?tag=vX.Y.Z` (leaving all older releases intact).
+2. If publishing a versioned release (or performing GitHub web actions like renaming the repo or creating a Release), stage `Samarium-X.Y.Z-win64.zip` into `<ArtifactDir>/browser_sandbox/uploads/Samarium-X.Y.Z-win64.zip` and use the **built-in browser subagent** to publish a new GitHub Release at `https://github.com/FaridBairamli/samarium-browser/releases/new?tag=vX.Y.Z` (leaving all older releases intact).

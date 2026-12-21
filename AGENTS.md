@@ -1,6 +1,6 @@
 # Samarium Browser — Agent Instructions & Project Rules
 
-This repository is **Samarium Browser** (formerly Aether Browser), a pure-Rust desktop web browser for Windows (`g:\My Drive\Browser`) published at `https://github.com/FaridBairamli/aether-browser`.
+This repository is **Samarium Browser** (formerly Aether Browser), a pure-Rust desktop web browser for Windows (`g:\My Drive\Browser`) published at `https://github.com/FaridBairamli/samarium-browser`.
 
 Read [PROJECT_INDEX.md](PROJECT_INDEX.md) for the complete crate/file/function map.
 

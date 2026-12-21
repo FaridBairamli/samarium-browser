@@ -611,6 +611,7 @@ impl SamariumApp {
             mcp_handle,
         };
 
+        app.webview_host.sync_plugins(&app.plugin_host.plugins);
         app.restore_session_or_newtab(&cc.egui_ctx);
         app.update_mcp_snapshot();
         app
@@ -2218,6 +2219,7 @@ if ($h -ne [IntPtr]::Zero) {{
         let p = self.palette();
         let active_private = self.tabs.get(self.active_tab).map(|t| t.is_private).unwrap_or(false);
         let active_url = self.tabs[self.active_tab].url.clone();
+        let active_title = self.tabs[self.active_tab].title.clone();
         let active_wv2 = self.tabs[self.active_tab].use_webview2;
         let active_ms = self.tabs[self.active_tab].last_load_ms;
         let can_back = self.tabs[self.active_tab].can_go_back();
@@ -2227,7 +2229,7 @@ if ($h -ne [IntPtr]::Zero) {{
             .exact_height(44.0)
             .frame(
                 Frame::new().fill(p.shell_bg).inner_margin(Margin {
-                    left: 12,
+                    left: 10,
                     right: 8,
                     top: 6,
                     bottom: 6,
@@ -2235,36 +2237,32 @@ if ($h -ne [IntPtr]::Zero) {{
             )
             .show(ctx, |ui| {
                 let bar_rect = ui.max_rect();
+                let mut topbar_hover_tip: Option<String> = None;
 
                 ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = 4.0;
 
-                    // Far-left real Samarium app logo + "Samarium" wordmark (draggable!)
+                    // Far-left compact Samarium emblem (draggable + double-click maximize)
                     let brand_resp = ui
                         .horizontal(|ui| {
                             if let Some(tex) = &self.app_logo_tex {
-                                ui.image((tex.id(), Vec2::new(20.0, 20.0)));
+                                ui.image((tex.id(), Vec2::new(18.0, 18.0)));
                             } else {
-                                Frame::new()
-                                    .fill(p.surface)
-                                    .stroke(Stroke::new(1.0_f32, p.border))
-                                    .corner_radius(CornerRadius::same(6))
-                                    .inner_margin(Margin::symmetric(5, 2))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new("Sm")
-                                                .strong()
-                                                .size(12.0)
-                                                .color(if active_private { p.private_accent } else { p.text }),
-                                        );
-                                    });
+                                ui.label(
+                                    RichText::new("Sm")
+                                        .strong()
+                                        .size(12.0)
+                                        .color(if active_private { p.private_accent } else { p.text }),
+                                );
                             }
-                            ui.label(
-                                RichText::new(if active_private { "Samarium · Private" } else { "Samarium" })
-                                    .strong()
-                                    .size(13.0)
-                                    .color(p.text),
-                            );
+                            if active_private {
+                                ui.label(
+                                    RichText::new("Private")
+                                        .strong()
+                                        .size(11.0)
+                                        .color(p.private_accent),
+                                );
+                            }
                         })
                         .response
                         .interact(Sense::click_and_drag());
@@ -2280,24 +2278,92 @@ if ($h -ne [IntPtr]::Zero) {{
                         ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_max));
                     }
 
-                    // Compute centered omnibox width while always reserving clean space for
-                    // right-side Extensions, Utility pills, and evenly spaced Windows controls.
+                    ui.add_space(4.0);
+
+                    // Brave-style far-left flat navigation controls: Back (<), Forward (>), Reload (↻)
+                    let (back_rect, back_resp) =
+                        ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::click());
+                    if can_back && back_resp.hovered() {
+                        ui.painter().rect_filled(back_rect, CornerRadius::same(6), p.surface_hover);
+                        ctx.set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if back_resp.hovered() {
+                        topbar_hover_tip = Some("Back (Alt+Left)".to_string());
+                    }
+                    ui.painter().text(
+                        back_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "‹",
+                        FontId::proportional(17.0),
+                        if can_back { p.text } else { p.text_muted.linear_multiply(0.45) },
+                    );
+                    if can_back && back_resp.clicked() {
+                        self.go_back(ctx);
+                    }
+
+                    let (fwd_rect, fwd_resp) =
+                        ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::click());
+                    if can_fwd && fwd_resp.hovered() {
+                        ui.painter().rect_filled(fwd_rect, CornerRadius::same(6), p.surface_hover);
+                        ctx.set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if fwd_resp.hovered() {
+                        topbar_hover_tip = Some("Forward (Alt+Right)".to_string());
+                    }
+                    ui.painter().text(
+                        fwd_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "›",
+                        FontId::proportional(17.0),
+                        if can_fwd { p.text } else { p.text_muted.linear_multiply(0.45) },
+                    );
+                    if can_fwd && fwd_resp.clicked() {
+                        self.go_forward(ctx);
+                    }
+
+                    let (rel_rect, rel_resp) =
+                        ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::click());
+                    if rel_resp.hovered() {
+                        ui.painter().rect_filled(rel_rect, CornerRadius::same(6), p.surface_hover);
+                        ctx.set_cursor_icon(CursorIcon::PointingHand);
+                        topbar_hover_tip = Some("Reload (Ctrl+R)".to_string());
+                    }
+                    ui.painter().text(
+                        rel_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "↻",
+                        FontId::proportional(15.0),
+                        if rel_resp.hovered() { p.text } else { p.text_muted },
+                    );
+                    if rel_resp.clicked() {
+                        self.reload_active(ctx);
+                    }
+
+                    // Brave-style generous centered omnibox with balanced draggable side spacers
                     let total_w = bar_rect.width();
-                    let nav_block_w = 56.0;
                     let left_used = ui.cursor().min.x - bar_rect.min.x;
-                    let right_reserved = if self.settings.show_extensions_bar {
-                        276.0
+                    let enabled_ext_count = if self.settings.show_extensions_bar {
+                        self.plugin_host.plugins.iter().filter(|pl| pl.enabled).take(5).count()
                     } else {
-                        204.0
+                        0
                     };
-                    let max_pill_w = (total_w - left_used - nav_block_w - right_reserved - 24.0).max(260.0);
-                    let pill_w = (total_w * 0.50).clamp(260.0, 740.0).min(max_pill_w);
-                    let ideal_start = (total_w - (pill_w + nav_block_w)) * 0.5;
-                    let max_start = (total_w - right_reserved - (pill_w + nav_block_w)).max(left_used + 8.0);
-                    let target_start = ideal_start.min(max_start).max(left_used + 12.0);
+                    let right_toolbar_w = 108.0 // Windows controls
+                        + 96.0 // Gemini + Downloads + Settings + dividers
+                        + if self.settings.show_extensions_bar {
+                            28.0 + (enabled_ext_count as f32 * 28.0)
+                        } else {
+                            0.0
+                        }
+                        + if self.available_update.is_some() { 68.0 } else { 0.0 };
+                    let bookmark_w = 32.0;
+                    let max_pill_w = (total_w - left_used - bookmark_w - right_toolbar_w - 36.0).max(260.0);
+                    let pill_w = (total_w * 0.54).clamp(320.0, 920.0).min(max_pill_w);
+                    let ideal_start = (total_w - (pill_w + bookmark_w)) * 0.48;
+                    let max_start = (total_w - right_toolbar_w - (pill_w + bookmark_w) - 12.0).max(left_used + 8.0);
+                    let target_start = ideal_start.min(max_start).max(left_used + 10.0);
                     let spacer = (target_start - left_used).max(8.0);
 
-                    // Draggable empty left spacer (never overlaps URL bar!)
+                    // Draggable empty left spacer
                     let (_, left_drag) =
                         ui.allocate_exact_size(Vec2::new(spacer, 28.0), Sense::click_and_drag());
                     if left_drag.drag_started_by(egui::PointerButton::Primary) {
@@ -2312,15 +2378,43 @@ if ($h -ne [IntPtr]::Zero) {{
                         ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_max));
                     }
 
-                    // Minimalist < and > navigation chevrons
-                    if icon_button_enabled(ui, "‹", 16.0, p, can_back, "Back (Alt+Left)").clicked() {
-                        self.go_back(ctx);
+                    // Brave-style Bookmark button directly to the left of the omnibox
+                    let is_bm = self
+                        .storage
+                        .as_ref()
+                        .and_then(|s| s.is_bookmarked(&active_url).ok())
+                        .unwrap_or(false);
+                    let (bm_rect, bm_resp) =
+                        ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::click());
+                    if bm_resp.hovered() {
+                        ui.painter().rect_filled(bm_rect, CornerRadius::same(6), p.surface_hover);
+                        ctx.set_cursor_icon(CursorIcon::PointingHand);
+                        topbar_hover_tip = Some(if is_bm {
+                            "Remove Bookmark".to_string()
+                        } else {
+                            "Bookmark This Page (Ctrl+D)".to_string()
+                        });
                     }
-                    if icon_button_enabled(ui, "›", 16.0, p, can_fwd, "Forward (Alt+Right)").clicked() {
-                        self.go_forward(ctx);
+                    ui.painter().text(
+                        bm_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        if is_bm { "★" } else { "☆" },
+                        FontId::proportional(14.5),
+                        if is_bm { p.accent } else if bm_resp.hovered() { p.text } else { p.text_muted },
+                    );
+                    if bm_resp.clicked() && !active_url.starts_with("samarium://") {
+                        if let Some(store) = &self.storage {
+                            if is_bm {
+                                let _ = store.remove_bookmark(&active_url);
+                                self.show_toast("Removed bookmark");
+                            } else {
+                                let _ = store.add_bookmark(&active_url, &active_title, "General");
+                                self.show_toast("Bookmarked page");
+                            }
+                        }
                     }
 
-                    // Centered Stealth Carbon Omnibox Pill with inline MCP / ms / Engine / Gemini chips
+                    // Brave-style sleek dark Omnibox Pill
                     let url_id = ui.id().with("address_text_edit");
                     let is_focused = ctx.memory(|m| m.has_focus(url_id));
                     let pill_stroke = if is_focused {
@@ -2331,25 +2425,31 @@ if ($h -ne [IntPtr]::Zero) {{
 
                     let engine_name = self.search_engine().name();
                     let pill_resp = Frame::new()
-                        .fill(p.surface)
+                        .fill(p.viewport_bg)
                         .stroke(pill_stroke)
                         .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(8, 3))
+                        .inner_margin(Margin::symmetric(10, 3))
                         .show(ui, |ui| {
                             ui.set_width(pill_w);
                             ui.horizontal_centered(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
+                                ui.spacing_mut().item_spacing.x = 6.0;
 
-                                // Subtle security lock / live blocked-ad shield trigger
+                                // Internal Samarium badge (like Brave's pill badge) or Site Shield / Lock
                                 let active_blocked = self.tabs[self.active_tab].blocked_count;
                                 let lock_str = if active_url.starts_with("samarium://") {
-                                    "⚙".to_string()
+                                    "Samarium".to_string()
                                 } else if active_blocked > 0 {
                                     format!("🛡 {active_blocked}")
                                 } else {
                                     "🔒".to_string()
                                 };
-                                let lock_col = if active_blocked > 0 { p.success } else { p.text_muted };
+                                let lock_col = if active_url.starts_with("samarium://") {
+                                    p.accent
+                                } else if active_blocked > 0 {
+                                    p.success
+                                } else {
+                                    p.text_muted
+                                };
                                 let lock_resp = ui.add(
                                     egui::Label::new(
                                         RichText::new(lock_str).size(11.5).color(lock_col),
@@ -2358,19 +2458,16 @@ if ($h -ne [IntPtr]::Zero) {{
                                 );
                                 if lock_resp.hovered() {
                                     ctx.set_cursor_icon(CursorIcon::PointingHand);
-                                }
-                                if lock_resp
-                                    .on_hover_text(format!(
+                                    topbar_hover_tip = Some(format!(
                                         "Site Shield ({active_blocked} blocked) & Permissions"
-                                    ))
-                                    .clicked()
-                                    && !active_url.starts_with("samarium://")
-                                {
+                                    ));
+                                }
+                                if lock_resp.clicked() && !active_url.starts_with("samarium://") {
                                     self.show_site_popover = !self.show_site_popover;
                                 }
 
-                                // Reserve space on the right of the pill for inline telemetry & action chips
-                                let right_chips_w = 248.0;
+                                // Reserve space on the right of the pill for inline telemetry & engine chips
+                                let right_chips_w = 186.0;
                                 let input_w = (pill_w - right_chips_w).max(120.0);
 
                                 let resp = ui.add_sized(
@@ -2495,28 +2592,14 @@ if ($h -ne [IntPtr]::Zero) {{
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.spacing_mut().item_spacing.x = 5.0;
 
-                                    // Vector-sparkle Gemini chip (zero missing-glyph boxes)
-                                    let gemini_open = self.right_panel.open
-                                        && self.right_panel.active_tab == RightPanelTab::Gemini;
-                                    if gemini_chip(ui, p, gemini_open)
-                                        .on_hover_text("Toggle Gemini AI, Notes & Vault Sidebar")
-                                        .clicked()
-                                    {
-                                        if gemini_open {
-                                            self.right_panel.open = false;
-                                        } else {
-                                            self.right_panel.open = true;
-                                            self.right_panel.active_tab = RightPanelTab::Gemini;
-                                        }
-                                    }
-
                                     // Per-site zoom badge (click to reset to 100%)
                                     let site_zoom = self.active_site_zoom();
                                     if site_zoom != 100 && !active_url.starts_with("samarium://") {
-                                        if pill_chip(ui, &format!("{site_zoom}%"), p, false)
-                                            .on_hover_text("Click to reset zoom to 100% (Ctrl+0)")
-                                            .clicked()
-                                        {
+                                        let zoom_resp = pill_chip(ui, &format!("{site_zoom}%"), p, false);
+                                        if zoom_resp.hovered() {
+                                            topbar_hover_tip = Some("Click to reset zoom to 100% (Ctrl+0)".to_string());
+                                        }
+                                        if zoom_resp.clicked() {
                                             self.adjust_active_zoom(0, true, ctx);
                                         }
                                     }
@@ -2531,10 +2614,11 @@ if ($h -ne [IntPtr]::Zero) {{
                                             })
                                         });
                                         if let Some(cred) = matched_cred {
-                                            if pill_chip(ui, "Fill", p, true)
-                                                .on_hover_text(format!("Autofill {} ({})", cred.site, cred.username))
-                                                .clicked()
-                                            {
+                                            let fill_resp = pill_chip(ui, "Fill", p, true);
+                                            if fill_resp.hovered() {
+                                                topbar_hover_tip = Some(format!("Autofill {} ({})", cred.site, cred.username));
+                                            }
+                                            if fill_resp.clicked() {
                                                 let tid = self.tabs[self.active_tab].id;
                                                 self.webview_host.autofill_credentials(
                                                     tid,
@@ -2548,10 +2632,11 @@ if ($h -ne [IntPtr]::Zero) {{
 
                                     // Engine chip (WebView2 / Rust)
                                     let mode_txt = if active_wv2 { "WebView2" } else { "Rust" };
-                                    if pill_chip(ui, mode_txt, p, false)
-                                        .on_hover_text("Click to switch active tab between WebView2 and Custom Rust Engine")
-                                        .clicked()
-                                    {
+                                    let mode_resp = pill_chip(ui, mode_txt, p, false);
+                                    if mode_resp.hovered() {
+                                        topbar_hover_tip = Some("Switch active tab: WebView2 / Rust Engine".to_string());
+                                    }
+                                    if mode_resp.clicked() {
                                         self.toggle_active_engine_mode(ctx);
                                     }
 
@@ -2583,13 +2668,11 @@ if ($h -ne [IntPtr]::Zero) {{
                                             .interact(Sense::click());
                                         if mcp_resp.hovered() {
                                             ctx.set_cursor_icon(CursorIcon::PointingHand);
+                                            topbar_hover_tip = Some(
+                                                "Universal MCP active — Click for setup".to_string(),
+                                            );
                                         }
-                                        if mcp_resp
-                                            .on_hover_text(format!(
-                                                "Universal MCP active (Claude Code, Codex, Cursor, Antigravity) — Click for setup"
-                                            ))
-                                            .clicked()
-                                        {
+                                        if mcp_resp.clicked() {
                                             self.show_mcp_popover = !self.show_mcp_popover;
                                             if self.show_mcp_popover {
                                                 self.show_extensions_popover = false;
@@ -2602,162 +2685,9 @@ if ($h -ne [IntPtr]::Zero) {{
                         });
                     self.address_bar_rect = pill_resp.response.rect;
 
-                    // Extensions Bar directly to the right of the search bar (toggleable in Settings)
-                    if self.settings.show_extensions_bar {
-                    let ext_bar_resp = Frame::new()
-                        .fill(p.surface)
-                        .stroke(Stroke::new(1.0_f32, p.border))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(5, 2))
-                        .show(ui, |ui| {
-                            ui.horizontal_centered(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                let mut toggle_ext_id: Option<String> = None;
-                                let ext_colors = [
-                                    Color32::from_rgb(99, 102, 241),
-                                    Color32::from_rgb(16, 185, 129),
-                                    Color32::from_rgb(245, 158, 11),
-                                    Color32::from_rgb(236, 72, 153),
-                                    Color32::from_rgb(14, 165, 233),
-                                ];
-                                for (idx, ext) in self
-                                    .plugin_host
-                                    .plugins
-                                    .iter()
-                                    .filter(|pl| pl.enabled)
-                                    .take(5)
-                                    .enumerate()
-                                {
-                                    let (rect, resp) =
-                                        ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::click());
-                                    let badge_col = ext_colors[idx % ext_colors.len()];
-                                    let bg = if resp.hovered() {
-                                        p.surface_hover
-                                    } else {
-                                        Color32::from_rgba_unmultiplied(
-                                            badge_col.r(),
-                                            badge_col.g(),
-                                            badge_col.b(),
-                                            42,
-                                        )
-                                    };
-                                    ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
-                                    let initial = ext
-                                        .name
-                                        .chars()
-                                        .next()
-                                        .unwrap_or('E')
-                                        .to_ascii_uppercase()
-                                        .to_string();
-                                    ui.painter().text(
-                                        rect.center(),
-                                        egui::Align2::CENTER_CENTER,
-                                        initial,
-                                        FontId::proportional(11.0),
-                                        badge_col,
-                                    );
-                                    if resp.hovered() {
-                                        ctx.set_cursor_icon(CursorIcon::PointingHand);
-                                    }
-                                    if resp
-                                        .on_hover_text(format!(
-                                            "{} (v{})\n{}\nClick to disable",
-                                            ext.name, ext.version, ext.description
-                                        ))
-                                        .clicked()
-                                    {
-                                        toggle_ext_id = Some(ext.id.clone());
-                                    }
-                                }
-                                if let Some(id) = toggle_ext_id {
-                                    self.plugin_host.toggle_plugin(&id);
-                                    self.show_toast("Toggled extension");
-                                }
-
-                                // Pure-vector Extensions menu button
-                                if extensions_bar_btn(ui, p, self.show_extensions_popover)
-                                    .on_hover_text("Extensions & User Scripts")
-                                    .clicked()
-                                {
-                                    self.show_extensions_popover = !self.show_extensions_popover;
-                                    if self.show_extensions_popover {
-                                        self.show_mcp_popover = false;
-                                        self.show_site_popover = false;
-                                    }
-                                }
-                            });
-                        });
-                    self.extensions_bar_rect = ext_bar_resp.response.rect;
-                    }
-
-                    // Downloads & Settings quick icons directly to the right of the search/extensions bar
-                    Frame::new()
-                        .fill(p.surface)
-                        .stroke(Stroke::new(1.0_f32, p.border))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(4, 2))
-                        .show(ui, |ui| {
-                            ui.horizontal_centered(|ui| {
-                                ui.spacing_mut().item_spacing.x = 3.0;
-                                let dl_active = active_url == "samarium://downloads";
-                                let (dl_rect, dl_resp) =
-                                    ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::click());
-                                if dl_active {
-                                    ui.painter().rect_filled(dl_rect, CornerRadius::same(6), p.surface_active);
-                                } else if dl_resp.hovered() {
-                                    ui.painter().rect_filled(dl_rect, CornerRadius::same(6), p.surface_hover);
-                                }
-                                ui.painter().text(
-                                    dl_rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    "↓",
-                                    FontId::proportional(13.5),
-                                    if dl_active || dl_resp.hovered() { p.text } else { p.text_muted },
-                                );
-                                if dl_resp.hovered() {
-                                    ctx.set_cursor_icon(CursorIcon::PointingHand);
-                                }
-                                if dl_resp.on_hover_text("Downloads (Ctrl+J)").clicked() {
-                                    self.show_downloads_popover = !self.show_downloads_popover;
-                                    if self.show_downloads_popover {
-                                        self.show_extensions_popover = false;
-                                        self.show_mcp_popover = false;
-                                        self.show_site_popover = false;
-                                        self.show_screenshot_popover = false;
-                                    }
-                                }
-                                self.downloads_btn_rect = dl_rect;
-
-                                let cfg_active = active_url == "samarium://settings";
-                                let (cfg_rect, cfg_resp) =
-                                    ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::click());
-                                if cfg_active {
-                                    ui.painter().rect_filled(cfg_rect, CornerRadius::same(6), p.surface_active);
-                                } else if cfg_resp.hovered() {
-                                    ui.painter().rect_filled(cfg_rect, CornerRadius::same(6), p.surface_hover);
-                                }
-                                ui.painter().text(
-                                    cfg_rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    "⚙",
-                                    FontId::proportional(13.5),
-                                    if cfg_active || cfg_resp.hovered() { p.text } else { p.text_muted },
-                                );
-                                if cfg_resp.hovered() {
-                                    ctx.set_cursor_icon(CursorIcon::PointingHand);
-                                }
-                                if cfg_resp.on_hover_text("Settings").clicked() {
-                                    self.open_new_tab("samarium://settings".to_string(), false, ctx);
-                                }
-                            });
-                        });
-
-                    // Clean breathing gap before far-right minimalist Windows controls
-                    ui.add_space(6.0);
-
-                    // Far-right minimalist vector Windows controls + draggable right spacer
+                    // Brave-style flat right-side icon toolbar + draggable spacer + Windows controls
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
+                        ui.spacing_mut().item_spacing.x = 3.0;
 
                         if window_control_btn(ui, WinControlKind::Close, p).clicked() {
                             self.persist_session();
@@ -2773,19 +2703,220 @@ if ($h -ne [IntPtr]::Zero) {{
                             ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
                         }
 
+                        // Subtle divider before window controls
+                        let (sep1, _) = ui.allocate_exact_size(Vec2::new(6.0, 18.0), Sense::hover());
+                        ui.painter().line_segment(
+                            [Pos2::new(sep1.center().x, sep1.min.y + 2.0), Pos2::new(sep1.center().x, sep1.max.y - 2.0)],
+                            Stroke::new(1.0_f32, p.border),
+                        );
+
+                        // Settings flat icon
+                        let cfg_active = active_url == "samarium://settings";
+                        let (cfg_rect, cfg_resp) =
+                            ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::click());
+                        if cfg_active {
+                            ui.painter().rect_filled(cfg_rect, CornerRadius::same(6), p.surface_active);
+                        } else if cfg_resp.hovered() {
+                            ui.painter().rect_filled(cfg_rect, CornerRadius::same(6), p.surface_hover);
+                        }
+                        ui.painter().text(
+                            cfg_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "⚙",
+                            FontId::proportional(14.5),
+                            if cfg_active || cfg_resp.hovered() { p.text } else { p.text_muted },
+                        );
+                        if cfg_resp.hovered() {
+                            ctx.set_cursor_icon(CursorIcon::PointingHand);
+                            topbar_hover_tip = Some("Settings".to_string());
+                        }
+                        if cfg_resp.clicked() {
+                            self.open_new_tab("samarium://settings".to_string(), false, ctx);
+                        }
+
+                        // Downloads flat icon
+                        let dl_active = active_url == "samarium://downloads" || self.show_downloads_popover;
+                        let (dl_rect, dl_resp) =
+                            ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::click());
+                        if dl_active {
+                            ui.painter().rect_filled(dl_rect, CornerRadius::same(6), p.surface_active);
+                        } else if dl_resp.hovered() {
+                            ui.painter().rect_filled(dl_rect, CornerRadius::same(6), p.surface_hover);
+                        }
+                        ui.painter().text(
+                            dl_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "↓",
+                            FontId::proportional(14.5),
+                            if dl_active || dl_resp.hovered() { p.text } else { p.text_muted },
+                        );
+                        if dl_resp.hovered() {
+                            ctx.set_cursor_icon(CursorIcon::PointingHand);
+                            topbar_hover_tip = Some("Downloads (Ctrl+J)".to_string());
+                        }
+                        if dl_resp.clicked() {
+                            self.show_downloads_popover = !self.show_downloads_popover;
+                            if self.show_downloads_popover {
+                                self.show_extensions_popover = false;
+                                self.show_mcp_popover = false;
+                                self.show_site_popover = false;
+                                self.show_screenshot_popover = false;
+                            }
+                        }
+                        self.downloads_btn_rect = dl_rect;
+
+                        // Gemini AI Sidebar toggle (flat vector sparkle like Brave Leo)
+                        let gemini_open = self.right_panel.open
+                            && self.right_panel.active_tab == RightPanelTab::Gemini;
+                        let gemini_resp = gemini_chip(ui, p, gemini_open);
+                        if gemini_resp.hovered() {
+                            topbar_hover_tip = Some("Toggle Gemini AI, Notes & Vault Sidebar".to_string());
+                        }
+                        if gemini_resp.clicked() {
+                            if gemini_open {
+                                self.right_panel.open = false;
+                            } else {
+                                self.right_panel.open = true;
+                                self.right_panel.active_tab = RightPanelTab::Gemini;
+                            }
+                        }
+
+                        // Flat Extensions strip (no outer box — clean Brave-style right toolbar)
+                        if self.settings.show_extensions_bar {
+                            let (sep2, _) = ui.allocate_exact_size(Vec2::new(6.0, 18.0), Sense::hover());
+                            ui.painter().line_segment(
+                                [Pos2::new(sep2.center().x, sep2.min.y + 2.0), Pos2::new(sep2.center().x, sep2.max.y - 2.0)],
+                                Stroke::new(1.0_f32, p.border),
+                            );
+
+                            let ext_menu_resp = extensions_bar_btn(ui, p, self.show_extensions_popover);
+                            if ext_menu_resp.hovered() {
+                                topbar_hover_tip = Some("Extensions & User Scripts".to_string());
+                            }
+                            if ext_menu_resp.clicked() {
+                                self.show_extensions_popover = !self.show_extensions_popover;
+                                if self.show_extensions_popover {
+                                    self.show_mcp_popover = false;
+                                    self.show_site_popover = false;
+                                }
+                            }
+                            self.extensions_bar_rect = ext_menu_resp.rect;
+
+                            let mut toggle_ext_id: Option<String> = None;
+                            let ext_colors = [
+                                Color32::from_rgb(99, 102, 241),
+                                Color32::from_rgb(16, 185, 129),
+                                Color32::from_rgb(245, 158, 11),
+                                Color32::from_rgb(236, 72, 153),
+                                Color32::from_rgb(14, 165, 233),
+                            ];
+                            let enabled_exts: Vec<_> = self
+                                .plugin_host
+                                .plugins
+                                .iter()
+                                .filter(|pl| pl.enabled)
+                                .take(5)
+                                .enumerate()
+                                .collect();
+                            for (idx, ext) in enabled_exts.into_iter().rev() {
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::click());
+                                let badge_col = ext_colors[idx % ext_colors.len()];
+                                let bg = if resp.hovered() {
+                                    p.surface_hover
+                                } else {
+                                    Color32::from_rgba_unmultiplied(
+                                        badge_col.r(),
+                                        badge_col.g(),
+                                        badge_col.b(),
+                                        38,
+                                    )
+                                };
+                                ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+                                let initial = ext
+                                    .name
+                                    .chars()
+                                    .next()
+                                    .unwrap_or('E')
+                                    .to_ascii_uppercase()
+                                    .to_string();
+                                ui.painter().text(
+                                    rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    initial,
+                                    FontId::proportional(11.0),
+                                    badge_col,
+                                );
+                                if resp.hovered() {
+                                    ctx.set_cursor_icon(CursorIcon::PointingHand);
+                                    topbar_hover_tip = Some(format!(
+                                        "{} (v{}) · Click to disable",
+                                        ext.name, ext.version
+                                    ));
+                                }
+                                if resp.clicked() {
+                                    toggle_ext_id = Some(ext.id.clone());
+                                }
+                            }
+                            if let Some(id) = toggle_ext_id {
+                                self.plugin_host.toggle_plugin(&id);
+                                self.webview_host.sync_plugins(&self.plugin_host.plugins);
+                                self.show_toast("Toggled extension (reload tab to apply)");
+                            }
+                        }
+
                         // Built-in Auto-Updater notification pill (#20)
                         if let Some(upd) = self.available_update.clone() {
-                            if pill_chip(ui, &format!("↑ v{}", upd.latest_version), p, true)
-                                .on_hover_text(format!("Update Samarium v{} ready — Click to open release", upd.latest_version))
-                                .clicked()
-                            {
+                            let upd_resp = pill_chip(ui, &format!("↑ v{}", upd.latest_version), p, true);
+                            if upd_resp.hovered() {
+                                topbar_hover_tip = Some(format!(
+                                    "Update Samarium v{} ready — Click to open release",
+                                    upd.latest_version
+                                ));
+                            }
+                            if upd_resp.clicked() {
                                 self.open_new_tab(upd.release_url, false, ctx);
                             }
                         }
 
                         let rem_w = ui.available_width().max(8.0);
-                        let (_, right_drag) =
+                        let (right_drag_rect, right_drag) =
                             ui.allocate_exact_size(Vec2::new(rem_w, 28.0), Sense::click_and_drag());
+                        // Paint top-bar hover tooltip strictly inside the 44px top bar so WebView2 never clips it
+                        if let Some(tip) = topbar_hover_tip {
+                            if right_drag_rect.width() > 60.0 {
+                                let max_chars = ((right_drag_rect.width() - 24.0) / 6.2).max(10.0) as usize;
+                                let display = truncate(&tip, max_chars);
+                                let font = FontId::proportional(11.0);
+                                let galley = ui.painter().layout_no_wrap(display, font, p.text);
+                                let pill_w = (galley.size().x + 16.0).min(right_drag_rect.width() - 8.0);
+                                let pill_h = 22.0;
+                                let pill_min = Pos2::new(
+                                    right_drag_rect.min.x + 6.0,
+                                    right_drag_rect.center().y - pill_h * 0.5,
+                                );
+                                let pill_rect = Rect::from_min_size(pill_min, Vec2::new(pill_w, pill_h));
+                                ui.painter().rect_filled(
+                                    pill_rect,
+                                    CornerRadius::same(6),
+                                    p.surface_active,
+                                );
+                                ui.painter().rect_stroke(
+                                    pill_rect,
+                                    CornerRadius::same(6),
+                                    Stroke::new(1.0_f32, p.border),
+                                    egui::StrokeKind::Inside,
+                                );
+                                ui.painter().galley(
+                                    Pos2::new(
+                                        pill_rect.min.x + 8.0,
+                                        pill_rect.center().y - galley.size().y * 0.5,
+                                    ),
+                                    galley,
+                                    p.text,
+                                );
+                            }
+                        }
                         if right_drag.drag_started_by(egui::PointerButton::Primary) {
                             if let Some(hwnd) = self.main_hwnd {
                                 start_window_drag(hwnd);
@@ -4148,14 +4279,7 @@ if ($h -ne [IntPtr]::Zero) {{
         let p = self.palette();
 
         egui::CentralPanel::default()
-            .frame(
-                Frame::new().fill(p.shell_bg).inner_margin(Margin {
-                    left: 4,
-                    right: 10,
-                    top: 0,
-                    bottom: 10,
-                }),
-            )
+            .frame(Frame::new().fill(p.shell_bg).inner_margin(Margin::ZERO))
             .show(ctx, |ui| {
                 if let Some(right_idx) = self
                     .split_tab
@@ -4277,7 +4401,8 @@ if ($h -ne [IntPtr]::Zero) {{
     ) -> Option<String> {
         let p = self.palette();
         let mut clicked_nav: Option<String> = None;
-        let border_col = if is_primary && self.split_tab.is_some() {
+        let in_split = self.split_tab.is_some();
+        let border_col = if is_primary && in_split {
             p.accent
         } else {
             p.border
@@ -4285,9 +4410,21 @@ if ($h -ne [IntPtr]::Zero) {{
 
         Frame::new()
             .fill(p.viewport_bg)
-            .stroke(Stroke::new(1.0_f32, border_col))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::same(1))
+            .stroke(if in_split {
+                Stroke::new(1.0_f32, border_col)
+            } else {
+                Stroke::NONE
+            })
+            .corner_radius(if in_split {
+                CornerRadius::same(8)
+            } else {
+                CornerRadius::ZERO
+            })
+            .inner_margin(if in_split {
+                Margin::same(1)
+            } else {
+                Margin::ZERO
+            })
             .show(ui, |ui| {
                 if is_primary {
                     self.active_viewport_rect = ui.max_rect();
@@ -4628,6 +4765,7 @@ if ($h -ne [IntPtr]::Zero) {{
                         }
                         if let Some(cid) = install_catalog_id {
                             if self.plugin_host.install_from_catalog(&cid).is_ok() {
+                                self.webview_host.sync_plugins(&self.plugin_host.plugins);
                                 self.show_toast("Installed extension!");
                             }
                         }
@@ -4641,6 +4779,7 @@ if ($h -ne [IntPtr]::Zero) {{
 
         if let Some(id) = toggle_id {
             self.plugin_host.toggle_plugin(&id);
+            self.webview_host.sync_plugins(&self.plugin_host.plugins);
         }
         if open_manager {
             self.open_new_tab("samarium://plugins".to_string(), false, ctx);
@@ -5678,6 +5817,7 @@ if ($h -ne [IntPtr]::Zero) {{
                         }
                         if let Some(id) = toggle_id {
                             self.plugin_host.toggle_plugin(&id);
+                            self.webview_host.sync_plugins(&self.plugin_host.plugins);
                         }
 
                         ui.add_space(18.0);
@@ -6560,7 +6700,7 @@ if ($h -ne [IntPtr]::Zero) {{
                                 ui.add_space(10.0);
                                 ui.horizontal_wrapped(|ui| {
                                     if pill_chip(ui, "Check GitHub Releases", p, true).clicked() {
-                                        *nav = Some("https://github.com/FaridBairamli/aether-browser/releases".to_string());
+                                        *nav = Some("https://github.com/FaridBairamli/samarium-browser/releases".to_string());
                                     }
                                     if pill_chip(ui, "Open Task Manager (Shift+Esc)", p, false).clicked() {
                                         *nav = Some("samarium://tasks".to_string());
@@ -6781,7 +6921,8 @@ impl eframe::App for SamariumApp {
             || self.show_mcp_popover
             || self.show_downloads_popover
             || self.show_screenshot_popover
-            || self.show_suggestions;
+            || self.show_suggestions
+            || self.tab_context_menu.is_some();
         let active_zoom = self.active_site_zoom();
         let active_tab = &self.tabs[self.active_tab];
         if active_tab.use_webview2

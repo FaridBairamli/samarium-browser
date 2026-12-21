@@ -55,4 +55,4 @@ g:\My Drive\Browser\
 - **Encrypted Google Drive sync:** `G:\My Drive\SamariumSync\samarium_sync.enc`
 - **Screenshots:** `%USERPROFILE%\Pictures\Samarium\`
 - **Local MCP Server:** `http://127.0.0.1:47777` (`/health`, `/mcp`, `/tabs`, `/page/text`, `/page/links`, `/open`, `/navigate`, `/eval`, `/close`, `/screenshot`)
-- **GitHub Repository:** `https://github.com/FaridBairamli/aether-browser`
+- **GitHub Repository:** `https://github.com/FaridBairamli/samarium-browser`

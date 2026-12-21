@@ -44,7 +44,7 @@ pub fn check_github_update(current_version: &str) -> Option<UpdateInfo> {
         .build()
         .ok()?;
     let resp = client
-        .get("https://api.github.com/repos/FaridBairamli/aether-browser/releases/latest")
+        .get("https://api.github.com/repos/FaridBairamli/samarium-browser/releases/latest")
         .send()
         .ok()?;
     if !resp.status().is_success() {
@@ -58,7 +58,7 @@ pub fn check_github_update(current_version: &str) -> Option<UpdateInfo> {
     }
     let release_url = val["html_url"]
         .as_str()
-        .unwrap_or("https://github.com/FaridBairamli/aether-browser/releases/latest")
+        .unwrap_or("https://github.com/FaridBairamli/samarium-browser/releases/latest")
         .to_string();
     let download_url = val["assets"]
         .as_array()

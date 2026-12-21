@@ -34,9 +34,9 @@ const AUTO_WEBVIEW_DOMAINS: &[&str] = &[
     "gemini.google.com",
 ];
 
-/// Chromium low-memory flags for WebView2 to drastically reduce multi-process RAM overhead.
+/// Chromium low-memory flags for WebView2 to reduce multi-process RAM overhead without 16-bit color banding.
 #[cfg(target_os = "windows")]
-const LOW_RAM_ARGS: &str = "--process-per-site --renderer-process-limit=2 --enable-low-end-device-mode --disable-background-networking --disable-gpu-shader-disk-cache --js-flags=--max-old-space-size=256";
+const LOW_RAM_ARGS: &str = "--process-per-site --renderer-process-limit=2 --disable-background-networking --disable-gpu-shader-disk-cache --js-flags=--max-old-space-size=256";
 
 #[derive(Debug, Clone)]
 pub enum WebViewIpcEvent {
@@ -58,6 +58,7 @@ fn build_webview_init_script(
     allowlist: &[String],
     custom_rules: &[String],
     zoom_percent: u32,
+    plugins: &[browser_plugins::PluginManifest],
 ) -> String {
     static BASE_SCRIPT: OnceLock<String> = OnceLock::new();
     let base = BASE_SCRIPT.get_or_init(|| {
@@ -374,14 +375,83 @@ fn build_webview_init_script(
         String::new()
     };
 
+    let plugins_payload: Vec<serde_json::Value> = plugins
+        .iter()
+        .filter(|p| p.enabled)
+        .map(|p| {
+            serde_json::json!({
+                "id": p.id,
+                "match_urls": p.match_urls,
+                "css": p.inject_css,
+                "js": p.inject_js,
+            })
+        })
+        .collect();
+    let plugins_json = serde_json::to_string(&plugins_payload).unwrap_or_else(|_| "[]".to_string());
+    let plugin_runner = format!(
+        r#"(function(){{
+  var plugins = {plugins_json};
+  function urlMatches(pat, href) {{
+    var p = (pat || '').trim().toLowerCase();
+    if (!p || p === '*' || p === '*://*/*') return true;
+    var h = (href || '').toLowerCase();
+    if (p.indexOf('*') !== -1) {{
+      var parts = p.split('*').filter(Boolean);
+      var idx = 0;
+      for (var i = 0; i < parts.length; i++) {{
+        var pos = h.indexOf(parts[i], idx);
+        if (pos === -1) return false;
+        idx = pos + parts[i].length;
+      }}
+      return true;
+    }}
+    return h.indexOf(p) !== -1;
+  }}
+  function runPlugins() {{
+    var href = window.location.href || '';
+    for (var i = 0; i < plugins.length; i++) {{
+      var pl = plugins[i];
+      if (!pl || !Array.isArray(pl.match_urls)) continue;
+      var matched = false;
+      for (var j = 0; j < pl.match_urls.length; j++) {{
+        if (urlMatches(pl.match_urls[j], href)) {{ matched = true; break; }}
+      }}
+      if (!matched) continue;
+      if (pl.css && pl.css.trim()) {{
+        var sid = 'samarium-plugin-css-' + pl.id;
+        if (!document.getElementById(sid)) {{
+          var st = document.createElement('style');
+          st.id = sid;
+          st.textContent = pl.css;
+          (document.head || document.documentElement).appendChild(st);
+        }}
+      }}
+      if (pl.js && pl.js.trim()) {{
+        try {{
+          (new Function(pl.js))();
+        }} catch (e) {{
+          console.warn('[Samarium Plugin]', pl.id, e);
+        }}
+      }}
+    }}
+  }}
+  if (document.readyState === 'loading') {{
+    document.addEventListener('DOMContentLoaded', runPlugins, {{ once: true }});
+  }} else {{
+    runPlugins();
+  }}
+}})();"#
+    );
+
     format!(
-        "window.__samariumAdblockEnabled = {};\nwindow.__samariumAutoRejectCookies = {};\nwindow.__samariumAllowlist = {};\nwindow.__samariumCustomRules = {};\n{}\n{}",
+        "window.__samariumAdblockEnabled = {};\nwindow.__samariumAutoRejectCookies = {};\nwindow.__samariumAllowlist = {};\nwindow.__samariumCustomRules = {};\n{}\n{}\n{}",
         if adblock_enabled { "true" } else { "false" },
         if auto_reject_cookies { "true" } else { "false" },
         allow_json,
         custom_json,
         zoom_css,
-        base
+        base,
+        plugin_runner
     )
 }
 
@@ -415,6 +485,7 @@ pub struct WebViewHost {
     auto_reject_cookies: Arc<AtomicBool>,
     allowlist: Arc<Mutex<Vec<String>>>,
     custom_rules: Arc<Mutex<Vec<String>>>,
+    plugins: Arc<Mutex<Vec<browser_plugins::PluginManifest>>>,
     ipc_tx: Option<Sender<WebViewIpcEvent>>,
 }
 
@@ -441,7 +512,14 @@ impl WebViewHost {
             auto_reject_cookies: Arc::new(AtomicBool::new(auto_reject_cookies)),
             allowlist: Arc::new(Mutex::new(allowlist)),
             custom_rules: Arc::new(Mutex::new(custom_rules)),
+            plugins: Arc::new(Mutex::new(Vec::new())),
             ipc_tx,
+        }
+    }
+
+    pub fn sync_plugins(&self, plugins: &[browser_plugins::PluginManifest]) {
+        if let Ok(mut g) = self.plugins.lock() {
+            *g = plugins.to_vec();
         }
     }
 
@@ -556,12 +634,14 @@ impl WebViewHost {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
+        let plugins_vec = self.plugins.lock().map(|g| g.clone()).unwrap_or_default();
         let init_script = build_webview_init_script(
             self.adblock_enabled.load(Ordering::Relaxed),
             self.auto_reject_cookies.load(Ordering::Relaxed),
             &allow_vec,
             &custom_vec,
             zoom_percent,
+            &plugins_vec,
         );
         let ipc_tx = self.ipc_tx.clone();
 
