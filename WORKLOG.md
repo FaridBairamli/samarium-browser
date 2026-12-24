@@ -379,3 +379,17 @@ A chronological log of everything built, fixed, tested, and verified for **Aethe
 * **What:** Updated `README.md` with all `v1.2.0` + `v1.3.0` features, bumped workspace/installer/README version to `1.3.0`, packaged `dist/Samarium-Setup-1.3.0.exe` and `dist/Samarium-1.3.0-win64.zip` (preserving all older `dist/*` releases), tagged `v1.3.0`, pushed `main` and tags to GitHub, and published the `v1.3.0` GitHub Release.
 * **Where:** `Cargo.toml`, `Cargo.lock`, `installer/samarium.iss`, `installer/Install-Samarium.ps1`, `README.md`, `dist/Samarium-Setup-1.3.0.exe`, `dist/Samarium-1.3.0-win64*`, `WORKLOG.md`.
 * **Verification:** `cargo test --workspace` (20/20 passed, 0 warnings), `cargo build --release -p browser-app` (0 warnings), Inno Setup 6 compile clean.
+
+### [2026-12-24 14:40] UI Polish — Overlap-Proof Dynamic Top Bar, Vector Back/Forward Chevrons, Bigger MCP Hitbox & Sidebar Keep-Open on Tab Close
+* **What:**
+  1. **Dynamic Overlap-Proof Top Bar (`main.rs`):** Fixed underestimated `right_toolbar_w` (now accounts for `Gemini` chip, both dividers, Downloads, Settings, Extensions bar, `Frame` inner padding, and window controls), added dynamic per-chip `right_chips_w` calculation inside the omnibox (`MCP`, `WebView2`/`Rust`, `ms`, `Fill`, `Zoom`), and clipped the omnibox pill contents so chips can never overlap extension icons at any window width.
+  2. **Symmetrical Pure-Vector Back/Forward Chevrons (`main.rs`):** Replaced misaligned Unicode `‹`/`›` text glyphs with exact geometric `egui::Painter` line segments centered on each button rect.
+  3. **Larger `● MCP` Pill Hitbox (`main.rs`):** Upgraded the bare label to a `56×22` emerald-bordered pill button with hover state and full-area click target.
+  4. **Sidebar Keep-Open & Next-Tab Selection on Close (`main.rs`):** Added `sidebar_keep_open_until` (750ms grace window after closing a tab from the sidebar so it stays expanded even if WebView2 briefly steals pointer hover during HWND swap), and ensured `close_tab()` cleanly selects the next tab (`idx.min(len - 1)`), syncs `active_workspace_id`, and wakes hibernated tabs.
+* **Where:** `crates/browser-app/src/main.rs`, `WORKLOG.md`.
+* **Verification:** `cargo test --workspace` (20/20 passed, 0 warnings).
+
+### [2026-12-24 14:49] Release v1.3.1 — Top-Bar Overlap Fix, Vector Chevrons, Bigger MCP Hitbox & Sidebar Keep-Open
+* **What:** Bumped version to `1.3.1`, packaged `dist/Samarium-Setup-1.3.1.exe` and `dist/Samarium-1.3.1-win64.zip` (preserving all older `dist/*` releases), tagged `v1.3.1`, pushed `main` and tags to GitHub, and published the `v1.3.1` GitHub Release.
+* **Where:** `Cargo.toml`, `Cargo.lock`, `installer/samarium.iss`, `installer/Install-Samarium.ps1`, `README.md`, `dist/Samarium-Setup-1.3.1.exe`, `dist/Samarium-1.3.1-win64*`, `WORKLOG.md`.
+* **Verification:** `cargo test --workspace` (20/20 passed, 0 warnings), `cargo build --release -p browser-app` (0 warnings), Inno Setup 6 compile clean.

@@ -457,6 +457,7 @@ struct SamariumApp {
     history_search: String,
     focus_address_bar: bool,
     sidebar_hovered: bool,
+    sidebar_keep_open_until: Option<Instant>,
     tab_context_menu: Option<(usize, Pos2)>,
     hovered_link: Option<String>,
     show_site_popover: bool,
@@ -619,6 +620,7 @@ impl SamariumApp {
             history_search: String::new(),
             focus_address_bar: false,
             sidebar_hovered: false,
+            sidebar_keep_open_until: None,
             tab_context_menu: None,
             hovered_link: None,
             show_site_popover: false,
@@ -901,13 +903,18 @@ impl SamariumApp {
             }
         }
         let removed_id = self.tabs[idx].id;
+        let was_active = idx == self.active_tab;
         self.webview_host.close_tab(removed_id);
         self.tabs.remove(idx);
-        if self.active_tab >= self.tabs.len() {
-            self.active_tab = self.tabs.len() - 1;
+        if was_active {
+            // Switch to the next tab (or the previous one if closing the last tab)
+            self.active_tab = idx.min(self.tabs.len() - 1);
         } else if idx < self.active_tab {
             self.active_tab = self.active_tab.saturating_sub(1);
+        } else if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
         }
+        self.active_workspace_id = self.tabs[self.active_tab].workspace_id.clone();
         self.sync_address_bar();
         self.persist_session();
         self.update_mcp_snapshot();
@@ -2762,7 +2769,7 @@ if ($h -ne [IntPtr]::Zero) {{
 
                     ui.add_space(4.0);
 
-                    // Brave-style far-left flat navigation controls: Back (<), Forward (>), Reload (↻)
+                    // Symmetrical pure-vector navigation controls: Back (<), Forward (>), Reload (↻)
                     let (back_rect, back_resp) =
                         ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::click());
                     if can_back && back_resp.hovered() {
@@ -2772,13 +2779,13 @@ if ($h -ne [IntPtr]::Zero) {{
                     if back_resp.hovered() {
                         topbar_hover_tip = Some("Back (Alt+Left)".to_string());
                     }
-                    ui.painter().text(
-                        back_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "‹",
-                        FontId::proportional(17.0),
-                        if can_back { p.text } else { p.text_muted.linear_multiply(0.45) },
-                    );
+                    {
+                        let c = back_rect.center();
+                        let col = if can_back { p.text } else { p.text_muted.linear_multiply(0.45) };
+                        let st = Stroke::new(1.6_f32, col);
+                        ui.painter().line_segment([Pos2::new(c.x + 2.5, c.y - 4.5), Pos2::new(c.x - 2.5, c.y)], st);
+                        ui.painter().line_segment([Pos2::new(c.x - 2.5, c.y), Pos2::new(c.x + 2.5, c.y + 4.5)], st);
+                    }
                     if can_back && back_resp.clicked() {
                         self.go_back(ctx);
                     }
@@ -2792,13 +2799,13 @@ if ($h -ne [IntPtr]::Zero) {{
                     if fwd_resp.hovered() {
                         topbar_hover_tip = Some("Forward (Alt+Right)".to_string());
                     }
-                    ui.painter().text(
-                        fwd_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "›",
-                        FontId::proportional(17.0),
-                        if can_fwd { p.text } else { p.text_muted.linear_multiply(0.45) },
-                    );
+                    {
+                        let c = fwd_rect.center();
+                        let col = if can_fwd { p.text } else { p.text_muted.linear_multiply(0.45) };
+                        let st = Stroke::new(1.6_f32, col);
+                        ui.painter().line_segment([Pos2::new(c.x - 2.5, c.y - 4.5), Pos2::new(c.x + 2.5, c.y)], st);
+                        ui.painter().line_segment([Pos2::new(c.x + 2.5, c.y), Pos2::new(c.x - 2.5, c.y + 4.5)], st);
+                    }
                     if can_fwd && fwd_resp.clicked() {
                         self.go_forward(ctx);
                     }
@@ -2821,7 +2828,7 @@ if ($h -ne [IntPtr]::Zero) {{
                         self.reload_active(ctx);
                     }
 
-                    // Brave-style generous centered omnibox with balanced draggable side spacers
+                    // Dynamic overlap-proof omnibox sizing based on exact right-toolbar width
                     let total_w = bar_rect.width();
                     let left_used = ui.cursor().min.x - bar_rect.min.x;
                     let enabled_ext_count = if self.settings.show_extensions_bar {
@@ -2829,21 +2836,30 @@ if ($h -ne [IntPtr]::Zero) {{
                     } else {
                         0
                     };
-                    let right_toolbar_w = 108.0 // Windows controls
-                        + 96.0 // Gemini + Downloads + Settings + dividers
+                    let right_toolbar_w = 114.0 // Windows controls + spacing
+                        + 12.0 // Divider 1 + padding
+                        + 29.0 * 2.0 // Settings + Downloads
+                        + 82.0 // Gemini AI chip + spacing
                         + if self.settings.show_extensions_bar {
-                            28.0 + (enabled_ext_count as f32 * 28.0)
+                            12.0 + 30.0 + (enabled_ext_count as f32 * 29.0)
                         } else {
                             0.0
                         }
-                        + if self.available_update.is_some() { 68.0 } else { 0.0 };
+                        + if self.available_update.is_some() { 72.0 } else { 0.0 };
                     let bookmark_w = 32.0;
-                    let max_pill_w = (total_w - left_used - bookmark_w - right_toolbar_w - 36.0).max(260.0);
-                    let pill_w = (total_w * 0.54).clamp(320.0, 920.0).min(max_pill_w);
-                    let ideal_start = (total_w - (pill_w + bookmark_w)) * 0.48;
-                    let max_start = (total_w - right_toolbar_w - (pill_w + bookmark_w) - 12.0).max(left_used + 8.0);
-                    let target_start = ideal_start.min(max_start).max(left_used + 10.0);
-                    let spacer = (target_start - left_used).max(8.0);
+                    let pill_frame_pad = 22.0;
+                    let available_for_pill =
+                        (total_w - left_used - bookmark_w - right_toolbar_w - pill_frame_pad - 24.0)
+                            .max(200.0);
+                    let pill_w = (total_w * 0.48)
+                        .clamp(240.0, 820.0)
+                        .min(available_for_pill);
+                    let total_center_w = pill_w + pill_frame_pad + bookmark_w;
+                    let ideal_start = (total_w - total_center_w) * 0.46;
+                    let max_start =
+                        (total_w - right_toolbar_w - total_center_w - 14.0).max(left_used + 6.0);
+                    let target_start = ideal_start.min(max_start).max(left_used + 6.0);
+                    let spacer = (target_start - left_used).max(6.0);
 
                     // Draggable empty left spacer
                     let (_, left_drag) =
@@ -2948,9 +2964,28 @@ if ($h -ne [IntPtr]::Zero) {{
                                     self.show_site_popover = !self.show_site_popover;
                                 }
 
-                                // Reserve space on the right of the pill for inline telemetry & engine chips
-                                let right_chips_w = 186.0;
-                                let input_w = (pill_w - right_chips_w).max(120.0);
+                                // Dynamically reserve space on the right for whichever inline chips are visible
+                                let site_zoom = self.active_site_zoom();
+                                let show_zoom = site_zoom != 100 && !active_url.starts_with("samarium://");
+                                let show_fill = !active_url.starts_with("samarium://") && {
+                                    let dom = domain_from_url(&active_url);
+                                    self.storage.as_ref().and_then(|s| {
+                                        s.list_vault_entries().ok()?.into_iter().find(|e| {
+                                            let es = e.site.to_ascii_lowercase();
+                                            !es.is_empty() && (dom.contains(&es) || es.contains(&dom))
+                                        })
+                                    }).is_some()
+                                };
+                                let lock_reserve = if active_url.starts_with("samarium://") { 68.0 } else if active_blocked > 0 { 44.0 } else { 24.0 };
+                                let right_chips_w = (if self.mcp_handle.running { 62.0 } else { 0.0 })
+                                    + (if active_wv2 { 72.0 } else { 44.0 })
+                                    + (if active_ms.is_some() { 48.0 } else { 0.0 })
+                                    + (if show_fill { 42.0 } else { 0.0 })
+                                    + (if show_zoom { 48.0 } else { 0.0 })
+                                    + 12.0;
+                                let input_w = (pill_w - lock_reserve - right_chips_w).max(64.0);
+                                let pill_clip = ui.max_rect().expand(2.0);
+                                ui.set_clip_rect(pill_clip);
 
                                 let resp = ui.add_sized(
                                     Vec2::new(input_w, 24.0),
@@ -3138,16 +3173,38 @@ if ($h -ne [IntPtr]::Zero) {{
                                             });
                                     }
 
-                                    // Clickable Emerald ● MCP live badge -> Universal MCP Connect Popover
+                                    // Clickable Emerald ● MCP live pill with generous hitbox -> Universal MCP Popover
                                     if self.mcp_handle.running {
-                                        let mcp_resp = ui
-                                            .horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 3.0;
-                                                ui.label(RichText::new("●").size(8.5).color(p.success));
-                                                ui.label(RichText::new("MCP").size(11.0).color(if self.show_mcp_popover { p.text } else { p.text_muted }));
-                                            })
-                                            .response
-                                            .interact(Sense::click());
+                                        let (mcp_rect, mcp_resp) = ui.allocate_exact_size(
+                                            Vec2::new(56.0, 22.0),
+                                            Sense::click(),
+                                        );
+                                        let mcp_bg = if self.show_mcp_popover {
+                                            p.surface_active
+                                        } else if mcp_resp.hovered() {
+                                            p.surface_hover
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(16, 185, 129, 24)
+                                        };
+                                        let mcp_stroke = if self.show_mcp_popover || mcp_resp.hovered() {
+                                            Stroke::new(1.0_f32, p.success)
+                                        } else {
+                                            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(16, 185, 129, 75))
+                                        };
+                                        ui.painter().rect_filled(mcp_rect, CornerRadius::same(6), mcp_bg);
+                                        ui.painter().rect_stroke(mcp_rect, CornerRadius::same(6), mcp_stroke, StrokeKind::Inside);
+                                        ui.painter().circle_filled(
+                                            Pos2::new(mcp_rect.min.x + 11.0, mcp_rect.center().y),
+                                            3.2,
+                                            p.success,
+                                        );
+                                        ui.painter().text(
+                                            Pos2::new(mcp_rect.min.x + 19.0, mcp_rect.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            "MCP",
+                                            FontId::proportional(11.0),
+                                            if self.show_mcp_popover || mcp_resp.hovered() { p.text } else { p.text_muted },
+                                        );
                                         if mcp_resp.hovered() {
                                             ctx.set_cursor_icon(CursorIcon::PointingHand);
                                             topbar_hover_tip = Some(
@@ -4009,8 +4066,14 @@ if ($h -ne [IntPtr]::Zero) {{
                 .input(|i| i.pointer.hover_pos())
                 .map(|pt| pt.x <= hover_zone_w + 4.0 && pt.y >= 44.0)
                 .unwrap_or(false);
+            let keep_open = self
+                .sidebar_keep_open_until
+                .is_some_and(|until| Instant::now() < until);
+            if !keep_open {
+                self.sidebar_keep_open_until = None;
+            }
             self.sidebar_hovered =
-                pointer_in || self.tab_context_menu.is_some() || self.adding_workspace;
+                pointer_in || keep_open || self.tab_context_menu.is_some() || self.adding_workspace;
 
             // Smooth 240ms eased slide + train-track animation (52px <-> 234px)
             let raw_t = ctx.animate_bool_with_time(
@@ -4480,7 +4543,14 @@ if ($h -ne [IntPtr]::Zero) {{
             self.select_tab(i, ctx);
         }
         if let Some(i) = close_idx {
+            // Keep the sliding left sidebar open after closing a tab so it never snaps shut
+            self.sidebar_keep_open_until = Some(Instant::now() + std::time::Duration::from_millis(750));
+            self.sidebar_hovered = true;
             self.close_tab(i);
+            if self.tabs.get(self.active_tab).is_some_and(|t| t.is_hibernated()) {
+                self.select_tab(self.active_tab, ctx);
+            }
+            ctx.request_repaint();
         }
 
         // 2. Workspaces Strip (Personal, Work, +) with clean breathing room above the bottom dock

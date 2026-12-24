@@ -4,7 +4,7 @@
 
 <br />
 
-[![Version](https://img.shields.io/badge/release-v1.3.0-0C0C0F?style=for-the-badge&logo=github&logoColor=white)](https://github.com/FaridBairamli/samarium-browser/releases/latest)
+[![Version](https://img.shields.io/badge/release-v1.3.1-0C0C0F?style=for-the-badge&logo=github&logoColor=white)](https://github.com/FaridBairamli/samarium-browser/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-100%25-B7410E?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Windows-11%20%7C%2010%20x64-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/FaridBairamli/samarium-browser/releases)
 [![MCP](https://img.shields.io/badge/Universal-MCP%20Ready-22C55E?style=for-the-badge)](#universal-mcp-integration)
@@ -178,7 +178,7 @@ codex mcp add samarium -- "C:\Users\<You>\AppData\Local\Samarium\samarium.exe" -
 ## Download & Install
 
 ### Prebuilt Windows Release (Recommended)
-1. Download **`Samarium-Setup-1.3.0.exe`** (installer with Windows Default Apps registration, no admin required) or **`Samarium-1.3.0-win64.zip`** (portable archive) from the [Releases page](https://github.com/FaridBairamli/samarium-browser/releases/latest).
+1. Download **`Samarium-Setup-1.3.1.exe`** (installer with Windows Default Apps registration, no admin required) or **`Samarium-1.3.1-win64.zip`** (portable archive) from the [Releases page](https://github.com/FaridBairamli/samarium-browser/releases/latest).
 2. Run the setup executable directly, or extract the zip and launch **`samarium.exe`** (portable) or run **`Install-Samarium.ps1`**.
 
 ### Build from Source
