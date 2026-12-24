@@ -355,6 +355,10 @@ pub struct BrowserSettings {
     pub site_zooms: std::collections::HashMap<String, u32>,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    #[serde(default)]
+    pub mcp_auth_token: String,
+    #[serde(default)]
+    pub block_private_network: bool,
 }
 
 fn default_ai_provider() -> AiProvider {
@@ -451,6 +455,8 @@ impl Default for BrowserSettings {
             adblock_custom_rules: Vec::new(),
             site_zooms: std::collections::HashMap::new(),
             auto_check_updates: true,
+            mcp_auth_token: String::new(),
+            block_private_network: false,
         }
     }
 }

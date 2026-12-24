@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
@@ -289,16 +289,80 @@ pub struct BrowserSnapshot {
 }
 
 #[derive(Debug, Clone)]
+pub enum McpToolReply {
+    Text(String),
+    ImagePng { base64_png: String, caption: String },
+    Error(String),
+}
+
+#[derive(Debug)]
 pub enum RemoteCommand {
-    OpenTab(String),
-    Navigate(String),
+    OpenTab {
+        url: String,
+        engine: Option<String>,
+    },
+    Navigate {
+        url: String,
+        engine: Option<String>,
+    },
     CloseTab(Option<u64>),
-    EvalJs(String),
     SwitchTab(u64),
-    TakeScreenshot,
-    ClickSelector(String),
-    TypeSelector { selector: String, text: String, submit: bool },
+    EvalJs {
+        code: String,
+        timeout_ms: u64,
+        reply: SyncSender<McpToolReply>,
+    },
+    TakeScreenshot {
+        save_to_disk: bool,
+        reply: SyncSender<McpToolReply>,
+    },
+    Snapshot {
+        max_chars: usize,
+        reply: SyncSender<McpToolReply>,
+    },
+    GetMarkdown {
+        max_chars: usize,
+        reply: SyncSender<McpToolReply>,
+    },
+    ClickTarget {
+        target: String,
+        reply: SyncSender<McpToolReply>,
+    },
+    TypeTarget {
+        target: String,
+        text: String,
+        submit: bool,
+        clear_first: bool,
+        reply: SyncSender<McpToolReply>,
+    },
+    FillForm {
+        fields: Vec<(String, String)>,
+        submit: bool,
+        reply: SyncSender<McpToolReply>,
+    },
+    PressKey {
+        key: String,
+        target: Option<String>,
+        reply: SyncSender<McpToolReply>,
+    },
+    SelectOption {
+        target: String,
+        value: String,
+        reply: SyncSender<McpToolReply>,
+    },
+    WaitFor {
+        selector: Option<String>,
+        text: Option<String>,
+        timeout_ms: u64,
+        reply: SyncSender<McpToolReply>,
+    },
     ScrollPage(i32),
+    GetConsoleMessages {
+        reply: SyncSender<McpToolReply>,
+    },
+    GetNetworkRequests {
+        reply: SyncSender<McpToolReply>,
+    },
 }
 
 pub struct ControlServerHandle {
@@ -306,11 +370,48 @@ pub struct ControlServerHandle {
     pub running: bool,
 }
 
-/// Start Samarium's local HTTP + MCP JSON-RPC 2.0 server for AI agent remote control.
+const MAX_MCP_BODY_BYTES: usize = 1024 * 1024; // 1 MiB safety cap
+const MAX_MCP_HEADER_BYTES: usize = 64 * 1024; // 64 KiB header cap
+
+fn constant_time_eq(left: &str, right: &str) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.bytes()
+        .zip(right.bytes())
+        .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+        == 0
+}
+
+fn origin_allowed(origin: &str) -> bool {
+    let Ok(allow_env) = std::env::var("SAMARIUM_MCP_ALLOWED_ORIGINS") else {
+        return false;
+    };
+    allow_env
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(|allowed| allowed.eq_ignore_ascii_case(origin.trim()))
+}
+
+fn bearer_authorized(auth_header: Option<&str>, expected_token: Option<&str>) -> bool {
+    match expected_token {
+        None => true,
+        Some(expected) if expected.is_empty() => true,
+        Some(expected) => auth_header
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .is_some_and(|provided| constant_time_eq(provided.trim(), expected)),
+    }
+}
+
+/// Start Samarium's hardened local HTTP + MCP JSON-RPC 2.0 server for AI agent remote control.
+/// Guards against drive-by browser CSRF (`Origin` rejection), oversized bodies (`1 MiB` ceiling),
+/// slow-loris reads (`15s` timeout), and supports optional constant-time Bearer token auth.
 pub fn start_control_server(
     port: u16,
     snapshot: Arc<Mutex<BrowserSnapshot>>,
     cmd_tx: Sender<RemoteCommand>,
+    auth_token: Arc<Mutex<Option<String>>>,
     wake_ui: Arc<dyn Fn() + Send + Sync>,
 ) -> ControlServerHandle {
     let addr = format!("127.0.0.1:{port}");
@@ -326,9 +427,10 @@ pub fn start_control_server(
         for stream in listener.incoming().flatten() {
             let snap = snapshot.clone();
             let tx = cmd_tx.clone();
+            let token = auth_token.clone();
             let wake = wake_ui.clone();
             std::thread::spawn(move || {
-                handle_connection(stream, snap, tx, wake);
+                handle_connection(stream, snap, tx, token, wake);
             });
         }
     });
@@ -339,18 +441,35 @@ pub fn start_control_server(
     }
 }
 
+fn send_http_json(stream: &mut TcpStream, status: &str, payload: &str, allowed_origin: Option<&str>) {
+    let cors_header = match allowed_origin {
+        Some(orig) => format!("Access-Control-Allow-Origin: {orig}\r\nVary: Origin\r\n"),
+        None => String::new(),
+    };
+    let http_resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{cors_header}Mcp-Session-Id: samarium-local-session\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    let _ = stream.write_all(http_resp.as_bytes());
+}
+
 fn handle_connection(
     mut stream: TcpStream,
     snapshot: Arc<Mutex<BrowserSnapshot>>,
     cmd_tx: Sender<RemoteCommand>,
+    auth_token: Arc<Mutex<Option<String>>>,
     wake_ui: Arc<dyn Fn() + Send + Sync>,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
     let mut raw = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let mut header_end: Option<usize> = None;
     let mut content_length: usize = 0;
     let mut sent_continue = false;
+    let mut origin_header: Option<String> = None;
+    let mut auth_header: Option<String> = None;
+    let mut content_type_header: Option<String> = None;
 
     loop {
         match stream.read(&mut chunk) {
@@ -358,18 +477,38 @@ fn handle_connection(
             Ok(n) => {
                 raw.extend_from_slice(&chunk[..n]);
                 if header_end.is_none() {
+                    if raw.len() > MAX_MCP_HEADER_BYTES {
+                        send_http_json(&mut stream, "431 Request Header Fields Too Large", r#"{"error":"headers too large"}"#, None);
+                        return;
+                    }
                     if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
                         let end = pos + 4;
                         header_end = Some(end);
                         let headers_str = String::from_utf8_lossy(&raw[..pos]);
-                        for line in headers_str.lines() {
+                        for line in headers_str.lines().skip(1) {
                             if let Some((k, v)) = line.split_once(':') {
-                                if k.trim().eq_ignore_ascii_case("content-length") {
-                                    content_length = v.trim().parse().unwrap_or(0);
-                                }
-                                if !sent_continue
-                                    && k.trim().eq_ignore_ascii_case("expect")
-                                    && v.to_ascii_lowercase().contains("100-continue")
+                                let key = k.trim();
+                                let val = v.trim();
+                                if key.eq_ignore_ascii_case("content-length") {
+                                    content_length = val.parse().unwrap_or(0);
+                                    if content_length > MAX_MCP_BODY_BYTES {
+                                        send_http_json(
+                                            &mut stream,
+                                            "413 Payload Too Large",
+                                            r#"{"error":"request body exceeds 1 MiB limit"}"#,
+                                            None,
+                                        );
+                                        return;
+                                    }
+                                } else if key.eq_ignore_ascii_case("origin") {
+                                    origin_header = Some(val.to_string());
+                                } else if key.eq_ignore_ascii_case("authorization") {
+                                    auth_header = Some(val.to_string());
+                                } else if key.eq_ignore_ascii_case("content-type") {
+                                    content_type_header = Some(val.to_string());
+                                } else if !sent_continue
+                                    && key.eq_ignore_ascii_case("expect")
+                                    && val.to_ascii_lowercase().contains("100-continue")
                                 {
                                     let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
                                     sent_continue = true;
@@ -382,9 +521,15 @@ fn handle_connection(
                     if raw.len() >= end + content_length {
                         break;
                     }
-                }
-                if raw.len() > 512 * 1024 {
-                    break;
+                    if raw.len().saturating_sub(end) > MAX_MCP_BODY_BYTES {
+                        send_http_json(
+                            &mut stream,
+                            "413 Payload Too Large",
+                            r#"{"error":"request body exceeds 1 MiB limit"}"#,
+                            None,
+                        );
+                        return;
+                    }
                 }
             }
             Err(_) => break,
@@ -394,12 +539,56 @@ fn handle_connection(
     if raw.is_empty() {
         return;
     }
+
+    // CSRF protection: reject browser cross-origin requests unless explicitly allowlisted.
+    // Native MCP clients (Claude Code, Codex, Cursor, Windsurf, Antigravity, --mcp-stdio) send no Origin.
+    let allowed_origin = match &origin_header {
+        Some(orig) => {
+            if origin_allowed(orig) {
+                Some(orig.as_str())
+            } else {
+                send_http_json(
+                    &mut stream,
+                    "403 Forbidden",
+                    r#"{"error":"cross-origin browser requests are blocked; set SAMARIUM_MCP_ALLOWED_ORIGINS to allowlist"}"#,
+                    None,
+                );
+                return;
+            }
+        }
+        None => None,
+    };
+
     let req_str = String::from_utf8_lossy(&raw);
     let mut lines = req_str.lines();
     let request_line = lines.next().unwrap_or("");
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("GET");
-    let path = parts.next().unwrap_or("/");
+    let raw_path = parts.next().unwrap_or("/");
+    let (path, query) = raw_path.split_once('?').unwrap_or((raw_path, ""));
+    let slim_mode = query
+        .split('&')
+        .any(|kv| kv == "slim=1" || kv == "slim=true");
+
+    // Optional constant-time Bearer token check (env var or Settings token).
+    // Leave GET /health accessible for local liveness checks.
+    if !(method == "GET" && path == "/health") && method != "OPTIONS" {
+        let configured_token = auth_token
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| std::env::var("SAMARIUM_MCP_TOKEN").ok().filter(|s| !s.is_empty()));
+        if !bearer_authorized(auth_header.as_deref(), configured_token.as_deref()) {
+            send_http_json(
+                &mut stream,
+                "401 Unauthorized",
+                r#"{"error":"missing or invalid Bearer token"}"#,
+                allowed_origin,
+            );
+            return;
+        }
+    }
 
     let body = if let Some(end) = header_end {
         let slice_end = (end + content_length).min(raw.len());
@@ -441,7 +630,11 @@ fn handle_connection(
         ("POST", "/open") => {
             let val: Value = serde_json::from_str(body).unwrap_or_default();
             if let Some(url) = val["url"].as_str() {
-                let _ = cmd_tx.send(RemoteCommand::OpenTab(url.to_string()));
+                let engine = val["engine"].as_str().map(str::to_string);
+                let _ = cmd_tx.send(RemoteCommand::OpenTab {
+                    url: url.to_string(),
+                    engine,
+                });
                 wake_ui();
                 ("200 OK", json!({ "ok": true, "opened": url }))
             } else {
@@ -451,7 +644,11 @@ fn handle_connection(
         ("POST", "/navigate") => {
             let val: Value = serde_json::from_str(body).unwrap_or_default();
             if let Some(url) = val["url"].as_str() {
-                let _ = cmd_tx.send(RemoteCommand::Navigate(url.to_string()));
+                let engine = val["engine"].as_str().map(str::to_string);
+                let _ = cmd_tx.send(RemoteCommand::Navigate {
+                    url: url.to_string(),
+                    engine,
+                });
                 wake_ui();
                 ("200 OK", json!({ "ok": true, "navigated": url }))
             } else {
@@ -461,9 +658,18 @@ fn handle_connection(
         ("POST", "/eval") => {
             let val: Value = serde_json::from_str(body).unwrap_or_default();
             if let Some(code) = val["code"].as_str() {
-                let _ = cmd_tx.send(RemoteCommand::EvalJs(code.to_string()));
+                let (rtx, rrx) = mpsc::sync_channel(1);
+                let _ = cmd_tx.send(RemoteCommand::EvalJs {
+                    code: code.to_string(),
+                    timeout_ms: 5000,
+                    reply: rtx,
+                });
                 wake_ui();
-                ("200 OK", json!({ "ok": true }))
+                match rrx.recv_timeout(Duration::from_secs(6)) {
+                    Ok(McpToolReply::Text(res)) => ("200 OK", json!({ "ok": true, "result": res })),
+                    Ok(McpToolReply::Error(e)) => ("200 OK", json!({ "ok": false, "error": e })),
+                    _ => ("200 OK", json!({ "ok": true, "result": null })),
+                }
             } else {
                 ("400 Bad Request", json!({ "error": "missing code" }))
             }
@@ -476,17 +682,29 @@ fn handle_connection(
             ("200 OK", json!({ "ok": true }))
         }
         ("POST", "/screenshot") => {
-            let _ = cmd_tx.send(RemoteCommand::TakeScreenshot);
+            let (rtx, rrx) = mpsc::sync_channel(1);
+            let _ = cmd_tx.send(RemoteCommand::TakeScreenshot {
+                save_to_disk: true,
+                reply: rtx,
+            });
             wake_ui();
-            ("200 OK", json!({ "ok": true }))
+            match rrx.recv_timeout(Duration::from_secs(10)) {
+                Ok(McpToolReply::ImagePng { caption, .. }) => {
+                    ("200 OK", json!({ "ok": true, "message": caption }))
+                }
+                Ok(McpToolReply::Text(msg)) => ("200 OK", json!({ "ok": true, "message": msg })),
+                Ok(McpToolReply::Error(e)) => ("500 Internal Server Error", json!({ "ok": false, "error": e })),
+                Err(_) => ("504 Gateway Timeout", json!({ "ok": false, "error": "screenshot timed out" })),
+            }
         }
         ("OPTIONS", "/mcp") => {
-            let http_resp = "HTTP/1.1 204 No Content\r\n\
-                Access-Control-Allow-Origin: *\r\n\
-                Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-                Access-Control-Allow-Headers: Content-Type, Mcp-Session-Id, Authorization\r\n\
-                Content-Length: 0\r\n\
-                Connection: close\r\n\r\n";
+            let cors_hdr = match allowed_origin {
+                Some(orig) => format!("Access-Control-Allow-Origin: {orig}\r\nVary: Origin\r\n"),
+                None => String::new(),
+            };
+            let http_resp = format!(
+                "HTTP/1.1 204 No Content\r\n{cors_hdr}Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Mcp-Session-Id, Authorization\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
             let _ = stream.write_all(http_resp.as_bytes());
             return;
         }
@@ -497,17 +715,33 @@ fn handle_connection(
                 "version": env!("CARGO_PKG_VERSION"),
                 "transport": ["streamable-http", "stdio"],
                 "endpoint": "/mcp",
+                "slim": slim_mode,
                 "status": "ready"
             }),
         ),
         ("POST", "/mcp") => {
-            match handle_mcp_jsonrpc_opt(body, &snapshot, &cmd_tx, &*wake_ui) {
+            if let Some(ct) = &content_type_header {
+                let media_type = ct.split(';').next().unwrap_or("").trim();
+                if !media_type.eq_ignore_ascii_case("application/json") {
+                    send_http_json(
+                        &mut stream,
+                        "415 Unsupported Media Type",
+                        r#"{"error":"Content-Type must be application/json"}"#,
+                        allowed_origin,
+                    );
+                    return;
+                }
+            }
+            match handle_mcp_jsonrpc_with_opts(body, &snapshot, &cmd_tx, &*wake_ui, slim_mode) {
                 Some(rpc_resp) => ("200 OK", rpc_resp),
                 None => {
-                    let http_resp = "HTTP/1.1 202 Accepted\r\n\
-                        Access-Control-Allow-Origin: *\r\n\
-                        Content-Length: 0\r\n\
-                        Connection: close\r\n\r\n";
+                    let cors_hdr = match allowed_origin {
+                        Some(orig) => format!("Access-Control-Allow-Origin: {orig}\r\nVary: Origin\r\n"),
+                        None => String::new(),
+                    };
+                    let http_resp = format!(
+                        "HTTP/1.1 202 Accepted\r\n{cors_hdr}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
                     let _ = stream.write_all(http_resp.as_bytes());
                     return;
                 }
@@ -517,93 +751,192 @@ fn handle_connection(
     };
 
     let payload = serde_json::to_string(&response_json).unwrap_or_else(|_| "{}".to_string());
-    let http_resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Mcp-Session-Id, Authorization\r\nMcp-Session-Id: samarium-local-session\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-        payload.len()
-    );
-    let _ = stream.write_all(http_resp.as_bytes());
+    send_http_json(&mut stream, status, &payload, allowed_origin);
 }
 
 pub fn mcp_tools_list() -> Value {
-    json!([
-        {
+    mcp_tools_list_filtered(false)
+}
+
+/// Returns the MCP tool schemas; when `slim` is true, advertises only the 9 core agent tools
+/// to conserve LLM context tokens while keeping all tools callable by name.
+pub fn mcp_tools_list_filtered(slim: bool) -> Value {
+    let all_tools = vec![
+        json!({
             "name": "samarium_list_tabs",
             "description": "List all open tabs in Samarium Browser",
             "inputSchema": { "type": "object", "properties": {} }
-        },
-        {
+        }),
+        json!({
             "name": "samarium_open_tab",
-            "description": "Open a new tab at the given URL in Samarium Browser",
+            "description": "Open a new tab at the given URL. Optional engine: 'auto' (default), 'rust' (fast low-RAM engine for static/docs pages), or 'webview2' (full Chromium engine for SPAs).",
             "inputSchema": {
                 "type": "object",
-                "properties": { "url": { "type": "string" } },
+                "properties": {
+                    "url": { "type": "string" },
+                    "engine": { "type": "string", "enum": ["auto", "rust", "webview2"] }
+                },
                 "required": ["url"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "samarium_navigate",
-            "description": "Navigate the active tab in Samarium Browser to a URL or search query",
+            "description": "Navigate the active tab in Samarium Browser to a URL or search query. Optional engine: 'auto', 'rust', or 'webview2'.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "url": { "type": "string" } },
+                "properties": {
+                    "url": { "type": "string" },
+                    "engine": { "type": "string", "enum": ["auto", "rust", "webview2"] }
+                },
                 "required": ["url"]
             }
-        },
-        {
+        }),
+        json!({
+            "name": "samarium_switch_tab",
+            "description": "Switch the active tab in Samarium Browser by tab_id",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "tab_id": { "type": "integer" } },
+                "required": ["tab_id"]
+            }
+        }),
+        json!({
+            "name": "samarium_snapshot",
+            "description": "Capture an ARIA-style interactive page snapshot with URL, title, numbered element refs ([e1], [e2], ...) for click/type/select, and token-budgeted visible text (skips hidden elements and password values).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "max_chars": { "type": "integer", "description": "Maximum characters to return (default 4000)" }
+                }
+            }
+        }),
+        json!({
+            "name": "samarium_markdown",
+            "description": "Extract the active page as clean structured Markdown (headings, links, code blocks, lists, tables; strips scripts/styles/tracking pixels).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "max_chars": { "type": "integer", "description": "Maximum characters to return (default 12000)" }
+                }
+            }
+        }),
+        json!({
             "name": "samarium_get_page_content",
-            "description": "Read the active tab's URL, title, and extracted text content",
+            "description": "Read the active tab's URL, title, and extracted Markdown/text content",
             "inputSchema": { "type": "object", "properties": {} }
-        },
-        {
+        }),
+        json!({
             "name": "samarium_get_page_links",
             "description": "List clickable links on the active page",
             "inputSchema": { "type": "object", "properties": {} }
-        },
-        {
+        }),
+        json!({
             "name": "samarium_eval_js",
-            "description": "Execute JavaScript in the active tab via Samarium's JS runtime",
+            "description": "Execute JavaScript in the active tab (awaits Promises) and return the serialized result or error.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "code": { "type": "string" } },
+                "properties": {
+                    "code": { "type": "string" },
+                    "timeout_ms": { "type": "integer", "description": "Execution timeout in ms (default 5000, max 15000)" }
+                },
                 "required": ["code"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "samarium_close_tab",
             "description": "Close a tab by ID (or the active tab if omitted)",
             "inputSchema": {
                 "type": "object",
                 "properties": { "tab_id": { "type": "integer" } }
             }
-        },
-        {
+        }),
+        json!({
             "name": "samarium_screenshot",
-            "description": "Capture a PNG screenshot of the Samarium Browser window (saved to Pictures/Samarium)",
-            "inputSchema": { "type": "object", "properties": {} }
-        },
-        {
-            "name": "samarium_click",
-            "description": "Click an element matching a CSS selector in the active tab",
+            "description": "Capture a PNG screenshot of the Samarium Browser window and return it directly as an MCP image/png block (optionally saving to Pictures/Samarium).",
             "inputSchema": {
                 "type": "object",
-                "properties": { "selector": { "type": "string" } },
-                "required": ["selector"]
+                "properties": {
+                    "save_to_disk": { "type": "boolean", "description": "Also save PNG file to Pictures/Samarium (default true)" }
+                }
             }
-        },
-        {
+        }),
+        json!({
+            "name": "samarium_click",
+            "description": "Click an element in the active tab by snapshot ref (e.g. 'e3') or CSS selector.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "Snapshot ref like 'e3' or CSS selector" },
+                    "selector": { "type": "string", "description": "Alias for target (CSS selector or ref)" }
+                }
+            }
+        }),
+        json!({
             "name": "samarium_type",
-            "description": "Focus and type text into an input matching a CSS selector in the active tab",
+            "description": "Focus and type text into an input in the active tab by snapshot ref (e.g. 'e2') or CSS selector, firing SPA input/change events.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "Snapshot ref like 'e2' or CSS selector" },
+                    "selector": { "type": "string", "description": "Alias for target" },
+                    "text": { "type": "string" },
+                    "submit": { "type": "boolean" },
+                    "clear_first": { "type": "boolean", "description": "Replace existing value (default true)" }
+                },
+                "required": ["text"]
+            }
+        }),
+        json!({
+            "name": "samarium_fill_form",
+            "description": "Fill multiple form fields at once (object mapping ref/selector -> value) and optionally submit.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "fields": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "submit": { "type": "boolean" }
+                },
+                "required": ["fields"]
+            }
+        }),
+        json!({
+            "name": "samarium_press_key",
+            "description": "Dispatch a keyboard key press (e.g. 'Enter', 'Escape', 'Tab', 'ArrowDown') on the focused element or optional target.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string" },
+                    "target": { "type": "string" },
+                    "selector": { "type": "string" }
+                },
+                "required": ["key"]
+            }
+        }),
+        json!({
+            "name": "samarium_select_option",
+            "description": "Select an <option> inside a <select> element by ref/selector and option value or visible text.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "value": { "type": "string" }
+                },
+                "required": ["value"]
+            }
+        }),
+        json!({
+            "name": "samarium_wait_for",
+            "description": "Wait until a CSS selector or text string appears on the active page (up to timeout_ms, default 10000).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "selector": { "type": "string" },
                     "text": { "type": "string" },
-                    "submit": { "type": "boolean" }
-                },
-                "required": ["selector", "text"]
+                    "timeout_ms": { "type": "integer" }
+                }
             }
-        },
-        {
+        }),
+        json!({
             "name": "samarium_scroll",
             "description": "Scroll the active page vertically by delta_y pixels (positive = down, negative = up)",
             "inputSchema": {
@@ -611,8 +944,54 @@ pub fn mcp_tools_list() -> Value {
                 "properties": { "delta_y": { "type": "integer" } },
                 "required": ["delta_y"]
             }
-        }
-    ])
+        }),
+        json!({
+            "name": "samarium_console_messages",
+            "description": "Return recent console.log/warn/error messages captured from the active tab",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "samarium_network_requests",
+            "description": "Return recent fetch/XHR/document network requests captured from the active tab",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+    ];
+
+    if !slim {
+        return Value::Array(all_tools);
+    }
+
+    const SLIM_ALLOW: &[&str] = &[
+        "samarium_navigate",
+        "samarium_snapshot",
+        "samarium_markdown",
+        "samarium_click",
+        "samarium_type",
+        "samarium_wait_for",
+        "samarium_eval_js",
+        "samarium_screenshot",
+        "samarium_close_tab",
+    ];
+    Value::Array(
+        all_tools
+            .into_iter()
+            .filter(|t| {
+                t["name"]
+                    .as_str()
+                    .is_some_and(|n| SLIM_ALLOW.contains(&n))
+            })
+            .collect(),
+    )
+}
+
+fn await_reply(rrx: mpsc::Receiver<McpToolReply>, wait: Duration) -> McpToolReply {
+    match rrx.recv_timeout(wait) {
+        Ok(reply) => reply,
+        Err(_) => McpToolReply::Error(format!(
+            "Timed out waiting for active tab response after {}ms",
+            wait.as_millis()
+        )),
+    }
 }
 
 /// Handles a JSON-RPC 2.0 MCP request; returns `None` for notifications (no response required).
@@ -621,6 +1000,16 @@ pub fn handle_mcp_jsonrpc_opt(
     snapshot: &Arc<Mutex<BrowserSnapshot>>,
     cmd_tx: &Sender<RemoteCommand>,
     wake_ui: &(dyn Fn() + Send + Sync),
+) -> Option<Value> {
+    handle_mcp_jsonrpc_with_opts(body, snapshot, cmd_tx, wake_ui, false)
+}
+
+pub fn handle_mcp_jsonrpc_with_opts(
+    body: &str,
+    snapshot: &Arc<Mutex<BrowserSnapshot>>,
+    cmd_tx: &Sender<RemoteCommand>,
+    wake_ui: &(dyn Fn() + Send + Sync),
+    slim_mode: bool,
 ) -> Option<Value> {
     let req: Value = match serde_json::from_str(body) {
         Ok(v) => v,
@@ -677,90 +1066,264 @@ pub fn handle_mcp_jsonrpc_opt(
             "jsonrpc": "2.0",
             "id": id,
             "result": {
-                "tools": mcp_tools_list()
+                "tools": mcp_tools_list_filtered(slim_mode)
             }
         }),
         "tools/call" => {
             let tool_name = req["params"]["name"].as_str().unwrap_or("");
             let args = &req["params"]["arguments"];
-            let text_result = match tool_name {
+            let target_arg = || {
+                args["target"]
+                    .as_str()
+                    .or_else(|| args["selector"].as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            };
+
+            let outcome: McpToolReply = match tool_name {
                 "samarium_list_tabs" | "aether_list_tabs" => {
                     let snap = snapshot.lock().unwrap();
-                    serde_json::to_string_pretty(&snap.tabs).unwrap_or_default()
+                    McpToolReply::Text(serde_json::to_string_pretty(&snap.tabs).unwrap_or_default())
                 }
                 "samarium_open_tab" | "aether_open_tab" => {
                     let url = args["url"].as_str().unwrap_or("samarium://newtab");
-                    let _ = cmd_tx.send(RemoteCommand::OpenTab(url.to_string()));
+                    let engine = args["engine"].as_str().map(str::to_string);
+                    let _ = cmd_tx.send(RemoteCommand::OpenTab {
+                        url: url.to_string(),
+                        engine: engine.clone(),
+                    });
                     wake_ui();
-                    format!("Opened new tab: {url}")
+                    McpToolReply::Text(match engine {
+                        Some(eng) => format!("Opened new tab ({eng} engine): {url}"),
+                        None => format!("Opened new tab: {url}"),
+                    })
                 }
                 "samarium_navigate" | "aether_navigate" => {
                     let url = args["url"].as_str().unwrap_or("samarium://newtab");
-                    let _ = cmd_tx.send(RemoteCommand::Navigate(url.to_string()));
+                    let engine = args["engine"].as_str().map(str::to_string);
+                    let _ = cmd_tx.send(RemoteCommand::Navigate {
+                        url: url.to_string(),
+                        engine,
+                    });
                     wake_ui();
-                    format!("Navigated active tab to: {url}")
+                    McpToolReply::Text(format!("Navigated active tab to: {url}"))
+                }
+                "samarium_switch_tab" => {
+                    if let Some(tid) = args["tab_id"].as_u64() {
+                        let _ = cmd_tx.send(RemoteCommand::SwitchTab(tid));
+                        wake_ui();
+                        McpToolReply::Text(format!("Switched to tab {tid}"))
+                    } else {
+                        McpToolReply::Error("Missing integer tab_id".to_string())
+                    }
+                }
+                "samarium_snapshot" => {
+                    let max_chars = args["max_chars"].as_u64().unwrap_or(4000).clamp(200, 32_000) as usize;
+                    let (rtx, rrx) = mpsc::sync_channel(1);
+                    let _ = cmd_tx.send(RemoteCommand::Snapshot { max_chars, reply: rtx });
+                    wake_ui();
+                    await_reply(rrx, Duration::from_secs(6))
+                }
+                "samarium_markdown" => {
+                    let max_chars = args["max_chars"].as_u64().unwrap_or(12_000).clamp(200, 64_000) as usize;
+                    let (rtx, rrx) = mpsc::sync_channel(1);
+                    let _ = cmd_tx.send(RemoteCommand::GetMarkdown { max_chars, reply: rtx });
+                    wake_ui();
+                    await_reply(rrx, Duration::from_secs(6))
                 }
                 "samarium_get_page_content" | "aether_get_page_content" => {
                     let snap = snapshot.lock().unwrap();
-                    format!(
+                    McpToolReply::Text(format!(
                         "Title: {}\nURL: {}\n\n{}",
                         snap.active_title, snap.active_url, snap.active_text
-                    )
+                    ))
                 }
                 "samarium_get_page_links" | "aether_get_page_links" => {
                     let snap = snapshot.lock().unwrap();
-                    serde_json::to_string_pretty(&snap.active_links).unwrap_or_default()
+                    McpToolReply::Text(
+                        serde_json::to_string_pretty(&snap.active_links).unwrap_or_default(),
+                    )
                 }
                 "samarium_eval_js" | "aether_eval_js" => {
                     let code = args["code"].as_str().unwrap_or("");
-                    let _ = cmd_tx.send(RemoteCommand::EvalJs(code.to_string()));
+                    let timeout_ms = args["timeout_ms"].as_u64().unwrap_or(5000).clamp(500, 15_000);
+                    let (rtx, rrx) = mpsc::sync_channel(1);
+                    let _ = cmd_tx.send(RemoteCommand::EvalJs {
+                        code: code.to_string(),
+                        timeout_ms,
+                        reply: rtx,
+                    });
                     wake_ui();
-                    "Dispatched JavaScript evaluation to active tab.".to_string()
+                    await_reply(rrx, Duration::from_millis(timeout_ms + 1500))
                 }
                 "samarium_close_tab" | "aether_close_tab" => {
                     let tid = args["tab_id"].as_u64();
                     let _ = cmd_tx.send(RemoteCommand::CloseTab(tid));
                     wake_ui();
-                    "Closed tab.".to_string()
+                    McpToolReply::Text("Closed tab.".to_string())
                 }
                 "samarium_screenshot" | "aether_screenshot" => {
-                    let _ = cmd_tx.send(RemoteCommand::TakeScreenshot);
-                    wake_ui();
-                    "Captured screenshot to Pictures\\Samarium.".to_string()
-                }
-                "samarium_click" | "aether_click" => {
-                    let sel = args["selector"].as_str().unwrap_or("");
-                    let _ = cmd_tx.send(RemoteCommand::ClickSelector(sel.to_string()));
-                    wake_ui();
-                    format!("Clicked selector: {sel}")
-                }
-                "samarium_type" | "aether_type" => {
-                    let sel = args["selector"].as_str().unwrap_or("");
-                    let text = args["text"].as_str().unwrap_or("");
-                    let submit = args["submit"].as_bool().unwrap_or(false);
-                    let _ = cmd_tx.send(RemoteCommand::TypeSelector {
-                        selector: sel.to_string(),
-                        text: text.to_string(),
-                        submit,
+                    let save_to_disk = args["save_to_disk"].as_bool().unwrap_or(true);
+                    let (rtx, rrx) = mpsc::sync_channel(1);
+                    let _ = cmd_tx.send(RemoteCommand::TakeScreenshot {
+                        save_to_disk,
+                        reply: rtx,
                     });
                     wake_ui();
-                    format!("Typed into selector: {sel}")
+                    await_reply(rrx, Duration::from_secs(12))
+                }
+                "samarium_click" | "aether_click" => {
+                    let target = target_arg();
+                    if target.is_empty() {
+                        McpToolReply::Error("Missing target or selector".to_string())
+                    } else {
+                        let (rtx, rrx) = mpsc::sync_channel(1);
+                        let _ = cmd_tx.send(RemoteCommand::ClickTarget { target, reply: rtx });
+                        wake_ui();
+                        await_reply(rrx, Duration::from_secs(6))
+                    }
+                }
+                "samarium_type" | "aether_type" => {
+                    let target = target_arg();
+                    let text = args["text"].as_str().unwrap_or("").to_string();
+                    let submit = args["submit"].as_bool().unwrap_or(false);
+                    let clear_first = args["clear_first"].as_bool().unwrap_or(true);
+                    if target.is_empty() {
+                        McpToolReply::Error("Missing target or selector".to_string())
+                    } else {
+                        let (rtx, rrx) = mpsc::sync_channel(1);
+                        let _ = cmd_tx.send(RemoteCommand::TypeTarget {
+                            target,
+                            text,
+                            submit,
+                            clear_first,
+                            reply: rtx,
+                        });
+                        wake_ui();
+                        await_reply(rrx, Duration::from_secs(6))
+                    }
+                }
+                "samarium_fill_form" => {
+                    let mut fields = Vec::new();
+                    if let Some(obj) = args["fields"].as_object() {
+                        for (k, v) in obj {
+                            fields.push((k.clone(), v.as_str().unwrap_or(&v.to_string()).to_string()));
+                        }
+                    }
+                    let submit = args["submit"].as_bool().unwrap_or(false);
+                    if fields.is_empty() {
+                        McpToolReply::Error("Missing non-empty fields object".to_string())
+                    } else {
+                        let (rtx, rrx) = mpsc::sync_channel(1);
+                        let _ = cmd_tx.send(RemoteCommand::FillForm {
+                            fields,
+                            submit,
+                            reply: rtx,
+                        });
+                        wake_ui();
+                        await_reply(rrx, Duration::from_secs(6))
+                    }
+                }
+                "samarium_press_key" => {
+                    let key = args["key"].as_str().unwrap_or("").to_string();
+                    let t = target_arg();
+                    let target = if t.is_empty() { None } else { Some(t) };
+                    if key.is_empty() {
+                        McpToolReply::Error("Missing key".to_string())
+                    } else {
+                        let (rtx, rrx) = mpsc::sync_channel(1);
+                        let _ = cmd_tx.send(RemoteCommand::PressKey {
+                            key,
+                            target,
+                            reply: rtx,
+                        });
+                        wake_ui();
+                        await_reply(rrx, Duration::from_secs(6))
+                    }
+                }
+                "samarium_select_option" => {
+                    let target = target_arg();
+                    let value = args["value"].as_str().unwrap_or("").to_string();
+                    if target.is_empty() {
+                        McpToolReply::Error("Missing target or selector".to_string())
+                    } else {
+                        let (rtx, rrx) = mpsc::sync_channel(1);
+                        let _ = cmd_tx.send(RemoteCommand::SelectOption {
+                            target,
+                            value,
+                            reply: rtx,
+                        });
+                        wake_ui();
+                        await_reply(rrx, Duration::from_secs(6))
+                    }
+                }
+                "samarium_wait_for" => {
+                    let selector = args["selector"].as_str().map(str::to_string);
+                    let text = args["text"].as_str().map(str::to_string);
+                    let timeout_ms = args["timeout_ms"].as_u64().unwrap_or(10_000).clamp(200, 30_000);
+                    if selector.is_none() && text.is_none() {
+                        McpToolReply::Error("Provide selector or text to wait for".to_string())
+                    } else {
+                        let (rtx, rrx) = mpsc::sync_channel(1);
+                        let _ = cmd_tx.send(RemoteCommand::WaitFor {
+                            selector,
+                            text,
+                            timeout_ms,
+                            reply: rtx,
+                        });
+                        wake_ui();
+                        await_reply(rrx, Duration::from_millis(timeout_ms + 2000))
+                    }
                 }
                 "samarium_scroll" | "aether_scroll" => {
                     let dy = args["delta_y"].as_i64().unwrap_or(400) as i32;
                     let _ = cmd_tx.send(RemoteCommand::ScrollPage(dy));
                     wake_ui();
-                    format!("Scrolled page by {dy}px")
+                    McpToolReply::Text(format!("Scrolled page by {dy}px"))
                 }
-                other => format!("Unknown tool: {other}"),
+                "samarium_console_messages" => {
+                    let (rtx, rrx) = mpsc::sync_channel(1);
+                    let _ = cmd_tx.send(RemoteCommand::GetConsoleMessages { reply: rtx });
+                    wake_ui();
+                    await_reply(rrx, Duration::from_secs(6))
+                }
+                "samarium_network_requests" => {
+                    let (rtx, rrx) = mpsc::sync_channel(1);
+                    let _ = cmd_tx.send(RemoteCommand::GetNetworkRequests { reply: rtx });
+                    wake_ui();
+                    await_reply(rrx, Duration::from_secs(6))
+                }
+                other => McpToolReply::Error(format!("Unknown tool: {other}")),
             };
-            json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "content": [{ "type": "text", "text": text_result }]
-                }
-            })
+
+            match outcome {
+                McpToolReply::Text(text_result) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": text_result }]
+                    }
+                }),
+                McpToolReply::ImagePng { base64_png, caption } => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [
+                            { "type": "image", "data": base64_png, "mimeType": "image/png" },
+                            { "type": "text", "text": caption }
+                        ]
+                    }
+                }),
+                McpToolReply::Error(err_msg) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "isError": true,
+                        "content": [{ "type": "text", "text": err_msg }]
+                    }
+                }),
+            }
         }
         _ => json!({
             "jsonrpc": "2.0",
@@ -783,19 +1346,26 @@ pub fn handle_mcp_jsonrpc(
     })
 }
 
-/// Runs a standard MCP stdio-to-HTTP bridge (`samarium.exe --mcp-stdio`) so Claude Code,
+/// Runs a standard MCP stdio-to-HTTP bridge (`samarium.exe --mcp-stdio [--slim]`) so Claude Code,
 /// Claude Desktop, Codex CLI, Cursor, Windsurf, Gemini CLI, and any MCP client can
 /// connect directly over stdio.
-pub fn run_mcp_stdio_bridge(port: u16) {
+pub fn run_mcp_stdio_bridge(port: u16, slim: bool) {
     use std::io::BufRead;
 
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(35))
         .build()
         .ok();
-    let endpoint = format!("http://127.0.0.1:{port}/mcp");
+    let endpoint = if slim {
+        format!("http://127.0.0.1:{port}/mcp?slim=1")
+    } else {
+        format!("http://127.0.0.1:{port}/mcp")
+    };
+    let bearer_token = std::env::var("SAMARIUM_MCP_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
 
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
@@ -827,10 +1397,14 @@ pub fn run_mcp_stdio_bridge(port: u16) {
 
         // Try forwarding to the live Samarium browser instance first
         let forwarded = client.as_ref().and_then(|c| {
-            c.post(&endpoint)
+            let mut rb = c
+                .post(&endpoint)
                 .header("Content-Type", "application/json")
-                .body(trimmed.to_string())
-                .send()
+                .body(trimmed.to_string());
+            if let Some(tok) = &bearer_token {
+                rb = rb.header("Authorization", format!("Bearer {tok}"));
+            }
+            rb.send()
                 .ok()
                 .and_then(|r| r.text().ok())
                 .filter(|t| !t.trim().is_empty())
@@ -858,7 +1432,7 @@ pub fn run_mcp_stdio_bridge(port: u16) {
                 "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
                 "resources/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "resources": [] } }),
                 "prompts/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "prompts": [] } }),
-                "tools/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": mcp_tools_list() } }),
+                "tools/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": mcp_tools_list_filtered(slim) } }),
                 "tools/call" => json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -897,10 +1471,20 @@ mod tests {
             &tx,
             &wake,
         );
-        assert!(list_resp["result"]["tools"].as_array().unwrap().len() >= 6);
+        assert!(list_resp["result"]["tools"].as_array().unwrap().len() >= 18);
+
+        let slim_resp = handle_mcp_jsonrpc_with_opts(
+            r#"{"jsonrpc":"2.0","id":11,"method":"tools/list"}"#,
+            &snap,
+            &tx,
+            &wake,
+            true,
+        )
+        .unwrap();
+        assert_eq!(slim_resp["result"]["tools"].as_array().unwrap().len(), 9);
 
         let call_resp = handle_mcp_jsonrpc(
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"samarium_open_tab","arguments":{"url":"https://example.com"}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"samarium_open_tab","arguments":{"url":"https://example.com","engine":"rust"}}}"#,
             &snap,
             &tx,
             &wake,
@@ -909,6 +1493,18 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("example.com"));
-        assert!(matches!(rx.try_recv().unwrap(), RemoteCommand::OpenTab(u) if u == "https://example.com"));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            RemoteCommand::OpenTab { url, engine } if url == "https://example.com" && engine.as_deref() == Some("rust")
+        ));
+    }
+
+    #[test]
+    fn bearer_and_constant_time_auth_checks() {
+        assert!(bearer_authorized(None, None));
+        assert!(bearer_authorized(Some("Bearer secret-123"), Some("secret-123")));
+        assert!(!bearer_authorized(Some("Bearer wrong"), Some("secret-123")));
+        assert!(!bearer_authorized(None, Some("secret-123")));
+        assert!(!origin_allowed("https://evil.example"));
     }
 }

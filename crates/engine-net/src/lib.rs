@@ -1,6 +1,12 @@
 pub mod adblock;
+pub mod ssrf;
 
 pub use adblock::AdBlocker;
+
+/// Standard Windows Chrome User-Agent aligned with WebView2 so Samarium's custom Rust engine
+/// doesn't leak a unique `CustomRustEngine` fingerprint or trigger unnecessary bot blocks.
+pub const DEFAULT_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
 use reqwest::blocking::Client;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, USER_AGENT};
@@ -49,6 +55,8 @@ pub enum NetError {
     Io(#[from] std::io::Error),
     #[error("Unsupported URL scheme: {0}")]
     UnsupportedScheme(String),
+    #[error("Blocked by Private Network / SSRF shield: {0}")]
+    BlockedPrivateNetwork(String),
 }
 
 fn format_reqwest_error(err: reqwest::Error) -> NetError {
@@ -103,6 +111,7 @@ pub struct HttpClient {
     client: Client,
     pub doh: DohProvider,
     pub block_third_party_cookies: bool,
+    pub block_private_network: bool,
     text_cache: Arc<Mutex<HashMap<String, (Instant, FetchedDocument)>>>,
 }
 
@@ -118,6 +127,14 @@ impl HttpClient {
     }
 
     pub fn with_privacy(doh: DohProvider, block_third_party_cookies: bool) -> Self {
+        Self::with_security(doh, block_third_party_cookies, false)
+    }
+
+    pub fn with_security(
+        doh: DohProvider,
+        block_third_party_cookies: bool,
+        block_private_network: bool,
+    ) -> Self {
         let client = Client::builder()
             .timeout(Duration::from_secs(12))
             .connect_timeout(Duration::from_secs(6))
@@ -125,13 +142,14 @@ impl HttpClient {
             .tcp_nodelay(true)
             .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
             .redirect(reqwest::redirect::Policy::limited(10))
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Samarium/1.0 CustomRustEngine/1.0")
+            .user_agent(DEFAULT_USER_AGENT)
             .build()
             .expect("failed to initialize HTTP client");
         Self {
             client,
             doh,
             block_third_party_cookies,
+            block_private_network,
             text_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -218,6 +236,10 @@ impl HttpClient {
         let parsed = Url::parse(raw_url).map_err(|e| NetError::InvalidUrl(e.to_string()))?;
         match parsed.scheme() {
             "http" | "https" => {
+                if self.block_private_network {
+                    ssrf::validate_public_url(&parsed)
+                        .map_err(NetError::BlockedPrivateNetwork)?;
+                }
                 let mut resp = self
                     .client
                     .get(parsed)
@@ -225,10 +247,7 @@ impl HttpClient {
                         ACCEPT,
                         "text/html,application/xhtml+xml,text/css,text/plain,*/*;q=0.8",
                     )
-                    .header(
-                        USER_AGENT,
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Samarium/1.0 CustomRustEngine/1.0",
-                    )
+                    .header(USER_AGENT, DEFAULT_USER_AGENT)
                     .send()
                     .map_err(format_reqwest_error)?;
 
@@ -274,6 +293,10 @@ impl HttpClient {
         let parsed = Url::parse(raw_url).map_err(|e| NetError::InvalidUrl(e.to_string()))?;
         match parsed.scheme() {
             "http" | "https" => {
+                if self.block_private_network {
+                    ssrf::validate_public_url(&parsed)
+                        .map_err(NetError::BlockedPrivateNetwork)?;
+                }
                 let mut resp = self.client.get(parsed).send().map_err(format_reqwest_error)?;
                 let content_type = resp
                     .headers()

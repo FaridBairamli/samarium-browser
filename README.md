@@ -4,7 +4,7 @@
 
 <br />
 
-[![Version](https://img.shields.io/badge/release-v1.1.1-0C0C0F?style=for-the-badge&logo=github&logoColor=white)](https://github.com/FaridBairamli/samarium-browser/releases/latest)
+[![Version](https://img.shields.io/badge/release-v1.2.0-0C0C0F?style=for-the-badge&logo=github&logoColor=white)](https://github.com/FaridBairamli/samarium-browser/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-100%25-B7410E?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Windows-11%20%7C%2010%20x64-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/FaridBairamli/samarium-browser/releases)
 [![MCP](https://img.shields.io/badge/Universal-MCP%20Ready-22C55E?style=for-the-badge)](#universal-mcp-integration)
@@ -32,7 +32,7 @@ It pairs a **from-scratch pure-Rust web engine** (HTML5 parser, CSS cascade, fle
 | **Shell Footprint** | High idle memory & multi-process bloat | **Low-RAM Windows 11 shell** (~166 MB idle, 30s tab eviction) |
 | **Sidebar UX** | Reflows page layout on expand/collapse | **Zero-reflow sliding rail** (`52px` → `234px`) with locked card heights |
 | **Ad & Tracker Blocking** | Requires third-party extensions | **Built-in 3-layer Shield** (`adblock-rust` + `document_start` + cosmetic CSS) |
-| **AI Agent Control** | External CDP hacks or fragile scrapers | **Native Universal MCP** (Streamable HTTP + `--mcp-stdio`, 11 tools) |
+| **AI Agent Control** | External CDP hacks or fragile scrapers | **Native Universal MCP** (Streamable HTTP + `--mcp-stdio [--slim]`, 20 tools + ARIA snapshots) |
 | **Local Privacy & Sync** | Account-tied cloud telemetry | **SQLite local-first** + AES-256-GCM encrypted Google Drive sync |
 
 ---

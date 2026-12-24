@@ -5,9 +5,10 @@ mod theme;
 mod webview_host;
 mod win32_utils;
 
+use base64::Engine as _;
 use browser_ai::{
     ask_ai, check_github_update, start_control_server, AiProviderKind, BrowserSnapshot,
-    ControlServerHandle, LinkSummary, RemoteCommand, TabSummary, UpdateInfo,
+    ControlServerHandle, LinkSummary, McpToolReply, RemoteCommand, TabSummary, UpdateInfo,
 };
 use browser_plugins::{PluginHost, PluginManifest};
 use browser_storage::sync::{export_encrypted_sync, import_encrypted_sync};
@@ -36,7 +37,7 @@ use panels::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use theme::{
@@ -66,7 +67,8 @@ fn load_window_icon() -> Option<egui::IconData> {
 fn main() -> eframe::Result<()> {
     // Universal MCP stdio bridge mode for Claude Code, Codex CLI, Cursor, Claude Desktop, Windsurf, etc.
     if std::env::args().any(|a| a == "--mcp-stdio") {
-        browser_ai::run_mcp_stdio_bridge(47777);
+        let slim = std::env::args().any(|a| a == "--slim");
+        browser_ai::run_mcp_stdio_bridge(47777, slim);
         return Ok(());
     }
 
@@ -207,6 +209,7 @@ struct Tab {
     scroll_offset_y: f32,
     console_logs: Vec<JsConsoleEntry>,
     network_logs: Vec<NetworkLogEntry>,
+    cached_markdown: String,
     state: PageState,
 }
 
@@ -239,6 +242,7 @@ impl Tab {
             scroll_offset_y: 0.0,
             console_logs: Vec::new(),
             network_logs: Vec::new(),
+            cached_markdown: String::new(),
             state,
         }
     }
@@ -264,7 +268,14 @@ impl Tab {
     fn extracted_text(&self) -> String {
         match &self.state {
             PageState::Ready { doc, .. } => doc.text_content(doc.body()),
-            _ => String::new(),
+            _ => self.cached_markdown.clone(),
+        }
+    }
+
+    fn extracted_markdown(&self) -> String {
+        match &self.state {
+            PageState::Ready { doc, .. } => doc.to_markdown(),
+            _ => self.cached_markdown.clone(),
         }
     }
 
@@ -466,7 +477,10 @@ struct SamariumApp {
     rx: Receiver<WorkerEvent>,
     mcp_snapshot: Arc<Mutex<BrowserSnapshot>>,
     mcp_rx: Receiver<RemoteCommand>,
+    mcp_auth_token: Arc<Mutex<Option<String>>>,
     mcp_handle: ControlServerHandle,
+    pending_rpc: HashMap<u64, SyncSender<McpToolReply>>,
+    next_rpc_id: u64,
 }
 
 impl SamariumApp {
@@ -499,9 +513,10 @@ impl SamariumApp {
             Some(ipc_tx),
         );
 
-        let http = HttpClient::with_privacy(
+        let http = HttpClient::with_security(
             doh_from_pref(settings.doh_provider),
             settings.block_third_party_cookies,
+            settings.block_private_network,
         );
 
         let (tx, rx) = mpsc::channel();
@@ -517,12 +532,20 @@ impl SamariumApp {
         }
         let mcp_snapshot = Arc::new(Mutex::new(BrowserSnapshot::default()));
         let (mcp_tx, mcp_rx) = mpsc::channel();
+        let mcp_auth_token = Arc::new(Mutex::new(
+            if settings.mcp_auth_token.trim().is_empty() {
+                None
+            } else {
+                Some(settings.mcp_auth_token.trim().to_string())
+            },
+        ));
         let wake_ctx = cc.egui_ctx.clone();
         let mcp_handle = if settings.mcp_enabled {
             start_control_server(
                 settings.mcp_port,
                 mcp_snapshot.clone(),
                 mcp_tx,
+                mcp_auth_token.clone(),
                 Arc::new(move || wake_ctx.request_repaint()),
             )
         } else {
@@ -608,7 +631,10 @@ impl SamariumApp {
             rx,
             mcp_snapshot,
             mcp_rx,
+            mcp_auth_token,
             mcp_handle,
+            pending_rpc: HashMap::new(),
+            next_rpc_id: 1,
         };
 
         app.webview_host.sync_plugins(&app.plugin_host.plugins);
@@ -727,14 +753,30 @@ impl SamariumApp {
     }
 
     fn open_new_tab(&mut self, url: String, is_private: bool, ctx: &egui::Context) {
+        self.open_new_tab_with_engine(url, is_private, None, ctx);
+    }
+
+    fn open_new_tab_with_engine(
+        &mut self,
+        url: String,
+        is_private: bool,
+        engine_override: Option<&str>,
+        ctx: &egui::Context,
+    ) {
         self.show_suggestions = false;
         self.selected_suggestion = None;
         self.inline_autocomplete = None;
         let ws = self.active_workspace_id.clone();
         let idx = self.open_tab_internal(url.clone(), ws, is_private, true);
         if !url.starts_with("samarium://") {
-            let use_wv2 = self.settings.default_engine_webview2
-                || (self.settings.auto_webview2 && should_auto_webview(&url));
+            let use_wv2 = match engine_override {
+                Some("rust") => false,
+                Some("webview2") => true,
+                _ => {
+                    self.settings.default_engine_webview2
+                        || (self.settings.auto_webview2 && should_auto_webview(&url))
+                }
+            };
             if use_wv2 {
                 self.tabs[idx].use_webview2 = true;
                 self.tabs[idx].state = PageState::Internal;
@@ -746,6 +788,7 @@ impl SamariumApp {
                     }
                 }
             } else {
+                self.tabs[idx].use_webview2 = false;
                 self.start_fetch(idx, url, ctx);
             }
         }
@@ -1180,6 +1223,24 @@ impl SamariumApp {
     }
 
     fn take_screenshot(&self, ctx: &egui::Context) {
+        self.capture_window_png(true, None, ctx);
+    }
+
+    fn take_screenshot_for_mcp(
+        &self,
+        save_to_disk: bool,
+        reply: SyncSender<McpToolReply>,
+        ctx: &egui::Context,
+    ) {
+        self.capture_window_png(save_to_disk, Some(reply), ctx);
+    }
+
+    fn capture_window_png(
+        &self,
+        save_to_disk: bool,
+        mcp_reply: Option<SyncSender<McpToolReply>>,
+        ctx: &egui::Context,
+    ) {
         let tx = self.tx.clone();
         let egui_ctx = ctx.clone();
         let pid = std::process::id();
@@ -1194,7 +1255,11 @@ impl SamariumApp {
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let file = pics.join(format!("samarium_{ts}.png"));
+            let file = if save_to_disk {
+                pics.join(format!("samarium_{ts}.png"))
+            } else {
+                std::env::temp_dir().join(format!("samarium_mcp_{pid}_{ts}.png"))
+            };
             let file_str = file.to_string_lossy().to_string();
 
             let script = format!(
@@ -1242,12 +1307,45 @@ if ($h -ne [IntPtr]::Zero) {{
                 .args(["-NoProfile", "-Command", &script])
                 .output();
 
-            let msg = if res.map(|o| o.status.success()).unwrap_or(false) && file.exists() {
-                format!("Screenshot saved to Pictures\\Samarium\\samarium_{ts}.png")
+            let ok = res.map(|o| o.status.success()).unwrap_or(false) && file.exists();
+            if let Some(reply_tx) = mcp_reply {
+                if ok {
+                    match std::fs::read(&file) {
+                        Ok(bytes) => {
+                            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                            let caption = if save_to_disk {
+                                format!(
+                                    "Captured screenshot ({} KB), saved to Pictures\\Samarium\\samarium_{ts}.png",
+                                    bytes.len() / 1024
+                                )
+                            } else {
+                                let _ = std::fs::remove_file(&file);
+                                format!("Captured screenshot ({} KB)", bytes.len() / 1024)
+                            };
+                            let _ = reply_tx.send(McpToolReply::ImagePng {
+                                base64_png: b64,
+                                caption,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = reply_tx.send(McpToolReply::Error(format!(
+                                "Failed reading captured PNG: {e}"
+                            )));
+                        }
+                    }
+                } else {
+                    let _ = reply_tx.send(McpToolReply::Error(
+                        "Screenshot capture failed (window may be minimized)".to_string(),
+                    ));
+                }
             } else {
-                "Screenshot failed".to_string()
-            };
-            let _ = tx.send(WorkerEvent::Toast(msg));
+                let msg = if ok {
+                    format!("Screenshot saved to Pictures\\Samarium\\samarium_{ts}.png")
+                } else {
+                    "Screenshot failed".to_string()
+                };
+                let _ = tx.send(WorkerEvent::Toast(msg));
+            }
             egui_ctx.request_repaint();
         });
     }
@@ -1344,9 +1442,10 @@ if ($h -ne [IntPtr]::Zero) {{
         tab.blocked_count = 0;
 
         let http = if tab.is_private {
-            HttpClient::with_privacy(
+            HttpClient::with_security(
                 doh_from_pref(self.settings.doh_provider),
                 self.settings.block_third_party_cookies,
+                self.settings.block_private_network,
             )
         } else {
             self.http.clone()
@@ -1708,21 +1807,74 @@ if ($h -ne [IntPtr]::Zero) {{
                 WebViewIpcEvent::FindCount { count } => {
                     self.find_count = count;
                 }
+                WebViewIpcEvent::OpenNewTab { tab_id, url } => {
+                    let is_private = self
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == tab_id)
+                        .map(|t| t.is_private)
+                        .unwrap_or(false);
+                    self.open_new_tab(url, is_private, ctx);
+                }
+                WebViewIpcEvent::RpcResult { req_id, ok, value } => {
+                    if let Some(reply_tx) = self.pending_rpc.remove(&req_id) {
+                        let msg = if ok {
+                            McpToolReply::Text(value)
+                        } else {
+                            McpToolReply::Error(value)
+                        };
+                        let _ = reply_tx.send(msg);
+                    }
+                }
+                WebViewIpcEvent::PageSummary {
+                    tab_id,
+                    title,
+                    url,
+                    markdown,
+                } => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        if !title.trim().is_empty() {
+                            tab.title = title;
+                        }
+                        if (url.starts_with("http://") || url.starts_with("https://"))
+                            && tab.url != url
+                        {
+                            tab.url = url;
+                        }
+                        tab.cached_markdown = markdown;
+                        snapshot_dirty = true;
+                    }
+                }
             }
         }
 
-        // Handle incoming Antigravity MCP / HTTP remote commands
+        // Handle incoming Antigravity / Universal MCP remote commands
         let mut remote_cmds = Vec::new();
         while let Ok(cmd) = self.mcp_rx.try_recv() {
             remote_cmds.push(cmd);
         }
         for cmd in remote_cmds {
             match cmd {
-                RemoteCommand::OpenTab(url) => {
+                RemoteCommand::OpenTab { url, engine } => {
                     let resolved = resolve_input(&url, self.search_engine());
-                    self.open_new_tab(resolved, false, ctx);
+                    self.open_new_tab_with_engine(resolved, false, engine.as_deref(), ctx);
                 }
-                RemoteCommand::Navigate(url) => {
+                RemoteCommand::Navigate { url, engine } => {
+                    if let Some(eng) = engine.as_deref() {
+                        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                            match eng {
+                                "rust" => {
+                                    let tid = tab.id;
+                                    tab.use_webview2 = false;
+                                    self.webview_host.close_tab(tid);
+                                }
+                                "webview2" => {
+                                    tab.use_webview2 = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     self.navigate_active(&url, ctx);
                 }
                 RemoteCommand::CloseTab(maybe_id) => {
@@ -1731,32 +1883,297 @@ if ($h -ne [IntPtr]::Zero) {{
                         .unwrap_or(self.active_tab);
                     self.close_tab(idx);
                 }
-                RemoteCommand::EvalJs(code) => {
-                    self.eval_js_in_active_tab(&code, ctx);
-                }
                 RemoteCommand::SwitchTab(id) => {
                     if let Some(pos) = self.tabs.iter().position(|t| t.id == id) {
                         self.select_tab(pos, ctx);
                     }
                 }
-                RemoteCommand::TakeScreenshot => {
-                    self.take_screenshot(ctx);
+                RemoteCommand::TakeScreenshot {
+                    save_to_disk,
+                    reply,
+                } => {
+                    self.take_screenshot_for_mcp(save_to_disk, reply, ctx);
                 }
-                RemoteCommand::ClickSelector(sel) => {
-                    let tid = self.tabs[self.active_tab].id;
-                    self.webview_host.click_selector(tid, &sel);
+                RemoteCommand::EvalJs {
+                    code,
+                    timeout_ms,
+                    reply,
+                } => {
+                    if self.tabs[self.active_tab].use_webview2 {
+                        let tid = self.tabs[self.active_tab].id;
+                        let req_id = self.next_rpc_id;
+                        self.next_rpc_id += 1;
+                        let payload = serde_json::json!({ "code": code, "timeout_ms": timeout_ms });
+                        if self.webview_host.dispatch_rpc(tid, req_id, "eval_js", &payload) {
+                            self.pending_rpc.insert(req_id, reply);
+                        } else {
+                            let _ = reply.send(McpToolReply::Error(
+                                "Active WebView2 tab is not initialized yet".to_string(),
+                            ));
+                        }
+                    } else {
+                        let tab = &mut self.tabs[self.active_tab];
+                        let url = tab.url.clone();
+                        let title = tab.title.clone();
+                        let body_text = tab.extracted_text();
+                        let out = JsRuntime::eval_with_page(&url, &title, &body_text, &code);
+                        tab.console_logs.extend(out.console);
+                        if let Some(err) = out.error {
+                            let _ = reply.send(McpToolReply::Error(err));
+                        } else {
+                            let _ = reply.send(McpToolReply::Text(out.value));
+                        }
+                    }
                 }
-                RemoteCommand::TypeSelector {
-                    selector,
+                RemoteCommand::Snapshot { max_chars, reply } => {
+                    if self.tabs[self.active_tab].use_webview2 {
+                        let tid = self.tabs[self.active_tab].id;
+                        let req_id = self.next_rpc_id;
+                        self.next_rpc_id += 1;
+                        let payload = serde_json::json!({ "max_chars": max_chars });
+                        if self.webview_host.dispatch_rpc(tid, req_id, "snapshot", &payload) {
+                            self.pending_rpc.insert(req_id, reply);
+                        } else {
+                            let tab = &self.tabs[self.active_tab];
+                            let _ = reply.send(McpToolReply::Text(format!(
+                                "Title: {}\nURL: {}\n\n{}",
+                                tab.title,
+                                tab.url,
+                                tab.extracted_markdown().chars().take(max_chars).collect::<String>()
+                            )));
+                        }
+                    } else {
+                        let tab = &self.tabs[self.active_tab];
+                        let snap = match &tab.state {
+                            PageState::Ready { doc, .. } => format!(
+                                "Title: {}\nURL: {}\n\n{}",
+                                tab.title,
+                                tab.url,
+                                doc.interactive_snapshot(max_chars)
+                            ),
+                            _ => format!("Title: {}\nURL: {}\n", tab.title, tab.url),
+                        };
+                        let _ = reply.send(McpToolReply::Text(snap));
+                    }
+                }
+                RemoteCommand::GetMarkdown { max_chars, reply } => {
+                    if self.tabs[self.active_tab].use_webview2 {
+                        let tid = self.tabs[self.active_tab].id;
+                        let req_id = self.next_rpc_id;
+                        self.next_rpc_id += 1;
+                        let payload = serde_json::json!({ "max_chars": max_chars });
+                        if self.webview_host.dispatch_rpc(tid, req_id, "markdown", &payload) {
+                            self.pending_rpc.insert(req_id, reply);
+                        } else {
+                            let md: String = self.tabs[self.active_tab]
+                                .extracted_markdown()
+                                .chars()
+                                .take(max_chars)
+                                .collect();
+                            let _ = reply.send(McpToolReply::Text(md));
+                        }
+                    } else {
+                        let md: String = self.tabs[self.active_tab]
+                            .extracted_markdown()
+                            .chars()
+                            .take(max_chars)
+                            .collect();
+                        let _ = reply.send(McpToolReply::Text(md));
+                    }
+                }
+                RemoteCommand::ClickTarget { target, reply } => {
+                    if self.tabs[self.active_tab].use_webview2 {
+                        let tid = self.tabs[self.active_tab].id;
+                        let req_id = self.next_rpc_id;
+                        self.next_rpc_id += 1;
+                        let payload = serde_json::json!({ "target": target });
+                        if self.webview_host.dispatch_rpc(tid, req_id, "click", &payload) {
+                            self.pending_rpc.insert(req_id, reply);
+                        } else {
+                            let _ = reply.send(McpToolReply::Error("WebView2 view not ready".into()));
+                        }
+                    } else {
+                        let _ = reply.send(McpToolReply::Error(
+                            "Element click requires WebView2 mode (or use samarium_navigate with link URL)".into(),
+                        ));
+                    }
+                }
+                RemoteCommand::TypeTarget {
+                    target,
                     text,
                     submit,
+                    clear_first,
+                    reply,
                 } => {
-                    let tid = self.tabs[self.active_tab].id;
-                    self.webview_host.type_selector(tid, &selector, &text, submit);
+                    if self.tabs[self.active_tab].use_webview2 {
+                        let tid = self.tabs[self.active_tab].id;
+                        let req_id = self.next_rpc_id;
+                        self.next_rpc_id += 1;
+                        let payload = serde_json::json!({
+                            "target": target,
+                            "text": text,
+                            "submit": submit,
+                            "clear_first": clear_first,
+                        });
+                        if self.webview_host.dispatch_rpc(tid, req_id, "type", &payload) {
+                            self.pending_rpc.insert(req_id, reply);
+                        } else {
+                            let _ = reply.send(McpToolReply::Error("WebView2 view not ready".into()));
+                        }
+                    } else {
+                        let _ = reply.send(McpToolReply::Error(
+                            "Element typing requires WebView2 mode".into(),
+                        ));
+                    }
+                }
+                RemoteCommand::FillForm {
+                    fields,
+                    submit,
+                    reply,
+                } => {
+                    if self.tabs[self.active_tab].use_webview2 {
+                        let tid = self.tabs[self.active_tab].id;
+                        let req_id = self.next_rpc_id;
+                        self.next_rpc_id += 1;
+                        let payload = serde_json::json!({ "fields": fields, "submit": submit });
+                        if self.webview_host.dispatch_rpc(tid, req_id, "fill_form", &payload) {
+                            self.pending_rpc.insert(req_id, reply);
+                        } else {
+                            let _ = reply.send(McpToolReply::Error("WebView2 view not ready".into()));
+                        }
+                    } else {
+                        let _ = reply.send(McpToolReply::Error(
+                            "Form fill requires WebView2 mode".into(),
+                        ));
+                    }
+                }
+                RemoteCommand::PressKey { key, target, reply } => {
+                    if self.tabs[self.active_tab].use_webview2 {
+                        let tid = self.tabs[self.active_tab].id;
+                        let req_id = self.next_rpc_id;
+                        self.next_rpc_id += 1;
+                        let payload = serde_json::json!({ "key": key, "target": target });
+                        if self.webview_host.dispatch_rpc(tid, req_id, "press_key", &payload) {
+                            self.pending_rpc.insert(req_id, reply);
+                        } else {
+                            let _ = reply.send(McpToolReply::Error("WebView2 view not ready".into()));
+                        }
+                    } else {
+                        let _ = reply.send(McpToolReply::Error(
+                            "Key press requires WebView2 mode".into(),
+                        ));
+                    }
+                }
+                RemoteCommand::SelectOption {
+                    target,
+                    value,
+                    reply,
+                } => {
+                    if self.tabs[self.active_tab].use_webview2 {
+                        let tid = self.tabs[self.active_tab].id;
+                        let req_id = self.next_rpc_id;
+                        self.next_rpc_id += 1;
+                        let payload = serde_json::json!({ "target": target, "value": value });
+                        if self.webview_host.dispatch_rpc(tid, req_id, "select_option", &payload) {
+                            self.pending_rpc.insert(req_id, reply);
+                        } else {
+                            let _ = reply.send(McpToolReply::Error("WebView2 view not ready".into()));
+                        }
+                    } else {
+                        let _ = reply.send(McpToolReply::Error(
+                            "Select option requires WebView2 mode".into(),
+                        ));
+                    }
+                }
+                RemoteCommand::WaitFor {
+                    selector,
+                    text,
+                    timeout_ms,
+                    reply,
+                } => {
+                    if self.tabs[self.active_tab].use_webview2 {
+                        let tid = self.tabs[self.active_tab].id;
+                        let req_id = self.next_rpc_id;
+                        self.next_rpc_id += 1;
+                        let payload = serde_json::json!({
+                            "selector": selector,
+                            "text": text,
+                            "timeout_ms": timeout_ms,
+                        });
+                        if self.webview_host.dispatch_rpc(tid, req_id, "wait_for", &payload) {
+                            self.pending_rpc.insert(req_id, reply);
+                        } else {
+                            let _ = reply.send(McpToolReply::Error("WebView2 view not ready".into()));
+                        }
+                    } else {
+                        let body = self.tabs[self.active_tab].extracted_text();
+                        let matched = text.as_deref().is_none_or(|t| body.contains(t));
+                        if matched {
+                            let _ = reply.send(McpToolReply::Text("Condition matched".into()));
+                        } else {
+                            let _ = reply.send(McpToolReply::Error("Text not found on Rust-engine page".into()));
+                        }
+                    }
                 }
                 RemoteCommand::ScrollPage(dy) => {
-                    let tid = self.tabs[self.active_tab].id;
-                    self.webview_host.scroll_page(tid, dy);
+                    if self.tabs[self.active_tab].use_webview2 {
+                        let tid = self.tabs[self.active_tab].id;
+                        self.webview_host.scroll_page(tid, dy);
+                    } else {
+                        let tab = &mut self.tabs[self.active_tab];
+                        tab.scroll_offset_y = (tab.scroll_offset_y + dy as f32).max(0.0);
+                    }
+                }
+                RemoteCommand::GetConsoleMessages { reply } => {
+                    if self.tabs[self.active_tab].use_webview2 {
+                        let tid = self.tabs[self.active_tab].id;
+                        let req_id = self.next_rpc_id;
+                        self.next_rpc_id += 1;
+                        if self
+                            .webview_host
+                            .dispatch_rpc(tid, req_id, "console", &serde_json::json!({}))
+                        {
+                            self.pending_rpc.insert(req_id, reply);
+                        } else {
+                            let _ = reply.send(McpToolReply::Text("[]".into()));
+                        }
+                    } else {
+                        let json = serde_json::to_string_pretty(&self.tabs[self.active_tab].console_logs)
+                            .unwrap_or_else(|_| "[]".to_string());
+                        let _ = reply.send(McpToolReply::Text(json));
+                    }
+                }
+                RemoteCommand::GetNetworkRequests { reply } => {
+                    if self.tabs[self.active_tab].use_webview2 {
+                        let tid = self.tabs[self.active_tab].id;
+                        let req_id = self.next_rpc_id;
+                        self.next_rpc_id += 1;
+                        if self
+                            .webview_host
+                            .dispatch_rpc(tid, req_id, "network", &serde_json::json!({}))
+                        {
+                            self.pending_rpc.insert(req_id, reply);
+                        } else {
+                            let _ = reply.send(McpToolReply::Text("[]".into()));
+                        }
+                    } else {
+                        let rows: Vec<serde_json::Value> = self.tabs[self.active_tab]
+                            .network_logs
+                            .iter()
+                            .map(|n| {
+                                serde_json::json!({
+                                    "url": n.url,
+                                    "kind": n.kind,
+                                    "status": n.status,
+                                    "size_bytes": n.size_bytes,
+                                    "blocked": n.blocked,
+                                })
+                            })
+                            .collect();
+                        let json = serde_json::to_string_pretty(&rows)
+                            .unwrap_or_else(|_| "[]".to_string());
+                        let _ = reply.send(McpToolReply::Text(json));
+                    }
                 }
             }
             snapshot_dirty = true;
@@ -1785,7 +2202,7 @@ if ($h -ne [IntPtr]::Zero) {{
             if let Some(active) = self.tabs.get(self.active_tab) {
                 snap.active_url = active.url.clone();
                 snap.active_title = active.title.clone();
-                snap.active_text = active.extracted_text().chars().take(16_000).collect();
+                snap.active_text = active.extracted_markdown().chars().take(16_000).collect();
                 snap.active_links = active.extracted_links();
             }
         }
@@ -1826,10 +2243,19 @@ if ($h -ne [IntPtr]::Zero) {{
             &self.settings.adblock_allowlist,
             &self.settings.adblock_custom_rules,
         );
-        self.http = HttpClient::with_privacy(
+        self.http = HttpClient::with_security(
             doh_from_pref(self.settings.doh_provider),
             self.settings.block_third_party_cookies,
+            self.settings.block_private_network,
         );
+        if let Ok(mut tok) = self.mcp_auth_token.lock() {
+            let trimmed = self.settings.mcp_auth_token.trim();
+            *tok = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
         apply_theme(ctx, self.settings.theme);
         if let Some(store) = &self.storage {
             let _ = store.save_settings(&self.settings);
@@ -3844,6 +4270,9 @@ if ($h -ne [IntPtr]::Zero) {{
                             select_idx = Some(idx);
                         }
                     }
+                    if row_resp.middle_clicked() {
+                        close_idx = Some(idx);
+                    }
                     if row_resp.secondary_clicked() {
                         let pos = row_resp.interact_pointer_pos().unwrap_or(tile_rect.center());
                         self.tab_context_menu = Some((
@@ -4273,7 +4702,7 @@ if ($h -ne [IntPtr]::Zero) {{
 
     fn render_content(&mut self, ctx: &egui::Context) {
         self.hovered_link = None;
-        let mut pending_nav: Option<(usize, String)> = None;
+        let mut pending_nav: Option<(usize, String, bool)> = None;
         let mut focus_pane: Option<usize> = None;
         let mut close_split = false;
         let p = self.palette();
@@ -4295,10 +4724,10 @@ if ($h -ne [IntPtr]::Zero) {{
                         ui.spacing_mut().item_spacing.x = 0.0;
 
                         ui.allocate_ui(Vec2::new(left_w, avail_h), |ui| {
-                            if let Some(url) =
+                            if let Some((url, in_new_tab)) =
                                 self.render_tab_pane(ui, self.active_tab, true, false, ctx)
                             {
-                                pending_nav = Some((self.active_tab, url));
+                                pending_nav = Some((self.active_tab, url, in_new_tab));
                             }
                         });
 
@@ -4342,18 +4771,18 @@ if ($h -ne [IntPtr]::Zero) {{
                                         });
                                     });
                                 ui.add_space(4.0);
-                                if let Some(url) =
+                                if let Some((url, in_new_tab)) =
                                     self.render_tab_pane(ui, right_idx, false, true, ctx)
                                 {
-                                    pending_nav = Some((right_idx, url));
+                                    pending_nav = Some((right_idx, url, in_new_tab));
                                 }
                             });
                         });
                     });
-                } else if let Some(url) =
+                } else if let Some((url, in_new_tab)) =
                     self.render_tab_pane(ui, self.active_tab, true, false, ctx)
                 {
-                    pending_nav = Some((self.active_tab, url));
+                    pending_nav = Some((self.active_tab, url, in_new_tab));
                 }
             });
 
@@ -4366,9 +4795,18 @@ if ($h -ne [IntPtr]::Zero) {{
             self.split_tab = Some(old);
             self.sync_address_bar();
         }
-        if let Some((tab_idx, url)) = pending_nav {
+        if let Some((tab_idx, url, in_new_tab)) = pending_nav {
             let target = resolve_input(&url, self.search_engine());
-            self.navigate_tab(tab_idx, target, true, ctx);
+            if in_new_tab {
+                let is_private = self
+                    .tabs
+                    .get(tab_idx)
+                    .map(|t| t.is_private)
+                    .unwrap_or(false);
+                self.open_new_tab(target, is_private, ctx);
+            } else {
+                self.navigate_tab(tab_idx, target, true, ctx);
+            }
         }
 
         if let Some(link) = &self.hovered_link {
@@ -4398,9 +4836,9 @@ if ($h -ne [IntPtr]::Zero) {{
         is_primary: bool,
         is_secondary: bool,
         ctx: &egui::Context,
-    ) -> Option<String> {
+    ) -> Option<(String, bool)> {
         let p = self.palette();
-        let mut clicked_nav: Option<String> = None;
+        let mut clicked_nav: Option<(String, bool)> = None;
         let in_split = self.split_tab.is_some();
         let border_col = if is_primary && in_split {
             p.accent
@@ -4431,7 +4869,7 @@ if ($h -ne [IntPtr]::Zero) {{
                 }
                 let url = self.tabs[tab_idx].url.clone();
                 if url.starts_with("samarium://") {
-                    clicked_nav = self.render_internal_page(ui, &url, ctx);
+                    clicked_nav = self.render_internal_page(ui, &url, ctx).map(|u| (u, false));
                     return;
                 }
                 if self.tabs[tab_idx].use_webview2 && !self.tabs[tab_idx].reader_mode {
@@ -4465,7 +4903,7 @@ if ($h -ne [IntPtr]::Zero) {{
                                 ui.label(RichText::new("Memory freed while inactive.").size(13.0).color(p.text_muted));
                                 ui.add_space(12.0);
                                 if pill_chip(ui, "Wake Tab", p, true).clicked() {
-                                    clicked_nav = Some(tab.url.clone());
+                                    clicked_nav = Some((tab.url.clone(), false));
                                 }
                             });
                         });
@@ -4514,7 +4952,7 @@ if ($h -ne [IntPtr]::Zero) {{
                                             );
                                             ui.add_space(18.0);
                                             if pill_chip(ui, "↻  Try Again", p, true).clicked() {
-                                                clicked_nav = Some(url.clone());
+                                                clicked_nav = Some((url.clone(), false));
                                             }
                                         });
                                     });
@@ -4558,12 +4996,17 @@ if ($h -ne [IntPtr]::Zero) {{
                                 }
                                 if let Some(href) = interaction.clicked_link {
                                     if let Some(resolved) = resolve_url(&tab.url, &href) {
-                                        clicked_nav = Some(resolved);
+                                        clicked_nav = Some((resolved, false));
+                                    }
+                                }
+                                if let Some(href) = interaction.middle_clicked_link {
+                                    if let Some(resolved) = resolve_url(&tab.url, &href) {
+                                        clicked_nav = Some((resolved, true));
                                     }
                                 }
                                 if let Some(form_url) = interaction.form_submit {
                                     if let Some(resolved) = resolve_url(&tab.url, &form_url) {
-                                        clicked_nav = Some(resolved);
+                                        clicked_nav = Some((resolved, false));
                                     }
                                 }
                             });
@@ -6363,6 +6806,8 @@ if ($h -ne [IntPtr]::Zero) {{
                                 changed |= ui.checkbox(&mut self.settings.auto_reject_cookies, "Auto-reject annoying GDPR cookie consent banners").changed();
                                 ui.add_space(6.0);
                                 changed |= ui.checkbox(&mut self.settings.strip_tracking_params, "Strip tracking URL parameters (utm_*, fbclid, gclid, si, ref)").changed();
+                                ui.add_space(6.0);
+                                changed |= ui.checkbox(&mut self.settings.block_private_network, "Private Network / SSRF Shield (block custom Rust engine from reaching localhost/LAN/metadata IPs)").changed();
                                 ui.add_space(10.0);
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new("Add Custom Block Domain:").size(12.0).color(p.text_muted));
@@ -6521,7 +6966,7 @@ if ($h -ne [IntPtr]::Zero) {{
                                     ui.add_space(12.0);
                                     ui.label(
                                         RichText::new(format!(
-                                            "● {} on 127.0.0.1:{}",
+                                            "● {} on 127.0.0.1:{} (Origin CSRF Guard Active)",
                                             if self.mcp_handle.running { "Running" } else { "Stopped" },
                                             self.mcp_handle.port
                                         ))
@@ -6530,19 +6975,31 @@ if ($h -ne [IntPtr]::Zero) {{
                                     );
                                 });
                                 ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Optional Bearer Token:").strong());
+                                    changed |= ui.add(
+                                        TextEdit::singleline(&mut self.settings.mcp_auth_token)
+                                            .password(true)
+                                            .desired_width(300.0)
+                                            .hint_text("Leave empty for local keyless access, or set SAMARIUM_MCP_TOKEN"),
+                                    ).changed();
+                                });
+                                ui.add_space(8.0);
                                 let port = self.mcp_handle.port;
                                 let exe_path = std::env::current_exe()
                                     .map(|pb| pb.to_string_lossy().to_string())
                                     .unwrap_or_else(|_| "samarium.exe".to_string());
                                 let claude_cmd = format!("claude mcp add --transport http samarium http://127.0.0.1:{port}/mcp");
                                 let codex_cmd = format!("codex mcp add samarium -- \"{exe_path}\" --mcp-stdio");
+                                let slim_cmd = format!("codex mcp add samarium -- \"{exe_path}\" --mcp-stdio --slim");
                                 let json_cfg = format!(
                                     "{{\n  \"mcpServers\": {{\n    \"samarium\": {{\n      \"command\": \"{}\",\n      \"args\": [\"--mcp-stdio\"]\n    }}\n  }}\n}}",
                                     exe_path.replace('\\', "\\\\")
                                 );
                                 for (label, cmd) in [
                                     ("Copy Claude Code (HTTP)", claude_cmd),
-                                    ("Copy Codex CLI (Stdio)", codex_cmd),
+                                    ("Copy Codex CLI (Stdio — 20 Tools)", codex_cmd),
+                                    ("Copy Slim MCP (Stdio — 9 Core Tools)", slim_cmd),
                                     ("Copy Cursor / Claude Desktop JSON", json_cfg),
                                 ] {
                                     if pill_chip(ui, label, p, false).clicked() {
@@ -6837,7 +7294,7 @@ impl eframe::App for SamariumApp {
                             .filter(|t| t.workspace_id == self.active_workspace_id)
                             .enumerate()
                         {
-                            let snippet: String = t.extracted_text().chars().take(1800).collect();
+                            let snippet: String = t.extracted_markdown().chars().take(1800).collect();
                             buf.push_str(&format!(
                                 "\n--- Tab {}: {} ({}) ---\n{}\n",
                                 i + 1,
@@ -6853,7 +7310,7 @@ impl eframe::App for SamariumApp {
                             "Active Page Title: {}\nActive Page URL: {}\n\n{}",
                             tab.title,
                             tab.url,
-                            tab.extracted_text()
+                            tab.extracted_markdown()
                         )
                     };
                     let tx = self.tx.clone();
@@ -6875,10 +7332,10 @@ impl eframe::App for SamariumApp {
                 }
                 RightPanelAction::ClipActivePage => {
                     let tab = &self.tabs[self.active_tab];
-                    let snippet: String = tab.extracted_text().chars().take(600).collect();
+                    let snippet: String = tab.extracted_markdown().chars().take(2000).collect();
                     if let Some(store) = &self.storage {
                         let _ = store.add_note(&tab.title, &snippet, &tab.url);
-                        self.show_toast(format!("Clipped \"{}\"", truncate(&tab.title, 28)));
+                        self.show_toast(format!("Clipped Markdown: \"{}\"", truncate(&tab.title, 26)));
                     }
                 }
                 RightPanelAction::Toast(msg) => self.show_toast(msg),

@@ -40,6 +40,11 @@ impl JsRuntime {
         code: &str,
     ) -> JsEvalOutput {
         let mut ctx = Context::default();
+        // Watchdog execution limits so runaway loops or infinite recursion in page/user scripts
+        // terminate cleanly with a runtime error instead of freezing a Samarium worker thread.
+        ctx.runtime_limits_mut().set_loop_iteration_limit(200_000);
+        ctx.runtime_limits_mut().set_recursion_limit(256);
+        ctx.runtime_limits_mut().set_stack_size_limit(2048);
 
         let logs: Rc<RefCell<Vec<JsConsoleEntry>>> = Rc::new(RefCell::new(Vec::new()));
         let new_title: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
@@ -100,6 +105,9 @@ impl JsRuntime {
             })
         };
 
+        let noop_null_fn = unsafe {
+            NativeFunction::from_closure(|_this, _args, _ctx| Ok(JsValue::null()))
+        };
         let doc_obj = ObjectInitializer::new(&mut ctx)
             .property(js_string!("title"), js_string!(title), Attribute::all())
             .property(js_string!("URL"), js_string!(url), Attribute::READONLY)
@@ -110,10 +118,12 @@ impl JsRuntime {
             )
             .function(set_title_fn, js_string!("setTitle"), 1)
             .function(inject_css_fn, js_string!("injectCSS"), 1)
+            .function(noop_null_fn.clone(), js_string!("getElementById"), 1)
+            .function(noop_null_fn, js_string!("querySelector"), 1)
             .build();
         let _ = ctx.register_global_property(js_string!("document"), doc_obj, Attribute::all());
 
-        // window object
+        // window & location & navigator objects
         let nav_sink = navigate_to.clone();
         let nav_fn = unsafe {
             NativeFunction::from_closure(move |_this, args, ctx| {
@@ -126,18 +136,34 @@ impl JsRuntime {
             })
         };
 
+        let (protocol, hostname, pathname) = parse_location_parts(url);
         let loc_obj = ObjectInitializer::new(&mut ctx)
             .property(js_string!("href"), js_string!(url), Attribute::all())
+            .property(js_string!("protocol"), js_string!(protocol), Attribute::READONLY)
+            .property(js_string!("hostname"), js_string!(hostname), Attribute::READONLY)
+            .property(js_string!("pathname"), js_string!(pathname), Attribute::READONLY)
             .build();
+        let navigator_obj = ObjectInitializer::new(&mut ctx)
+            .property(
+                js_string!("userAgent"),
+                js_string!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"),
+                Attribute::READONLY,
+            )
+            .property(js_string!("platform"), js_string!("Win32"), Attribute::READONLY)
+            .property(js_string!("language"), js_string!("en-US"), Attribute::READONLY)
+            .property(js_string!("webdriver"), false, Attribute::READONLY)
+            .build();
+        let _ = ctx.register_global_property(js_string!("navigator"), navigator_obj.clone(), Attribute::READONLY);
         let win_obj = ObjectInitializer::new(&mut ctx)
             .property(js_string!("location"), loc_obj, Attribute::all())
+            .property(js_string!("navigator"), navigator_obj, Attribute::READONLY)
             .function(nav_fn, js_string!("navigate"), 1)
             .build();
         let _ = ctx.register_global_property(js_string!("window"), win_obj, Attribute::all());
 
         // samarium metadata object
         let samarium_obj = ObjectInitializer::new(&mut ctx)
-            .property(js_string!("version"), js_string!("1.0.1"), Attribute::READONLY)
+            .property(js_string!("version"), js_string!(env!("CARGO_PKG_VERSION")), Attribute::READONLY)
             .property(js_string!("engine"), js_string!("boa_engine"), Attribute::READONLY)
             .build();
         let _ = ctx.register_global_property(js_string!("samarium"), samarium_obj, Attribute::READONLY);
@@ -167,6 +193,22 @@ impl JsRuntime {
         output.injected_css = injected_css.borrow().clone();
         output
     }
+}
+
+fn parse_location_parts(raw: &str) -> (String, String, String) {
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return (String::new(), String::new(), raw.to_string());
+    };
+    let (host_port, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let hostname = host_port.split(':').next().unwrap_or(host_port);
+    (
+        format!("{scheme}:"),
+        hostname.to_string(),
+        path.split(['?', '#']).next().unwrap_or("/").to_string(),
+    )
 }
 
 /// Match a user-script or plugin pattern (e.g. `*`, `example.com`, `*.wikipedia.org`) against a URL.
@@ -212,5 +254,16 @@ mod tests {
         assert!(matches_url_pattern("*", "https://example.com"));
         assert!(matches_url_pattern("*.wikipedia.org", "https://en.wikipedia.org/wiki/Rust"));
         assert!(!matches_url_pattern("github.com", "https://example.com"));
+    }
+
+    #[test]
+    fn watchdog_stops_infinite_loop_cleanly() {
+        let out = JsRuntime::eval_with_page(
+            "https://example.com/test",
+            "Loop Test",
+            "",
+            "while (true) {}",
+        );
+        assert!(out.error.is_some(), "infinite loop must terminate with runtime limit error");
     }
 }

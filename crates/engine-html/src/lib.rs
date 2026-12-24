@@ -235,6 +235,240 @@ impl Document {
             }
         }
     }
+
+    /// Convert the parsed DOM body into clean Markdown suitable for LLMs, Web Clipper, and MCP.
+    /// Uses an explicit depth-capped walk so deeply nested documents cannot overflow the stack.
+    pub fn to_markdown(&self) -> String {
+        let body = self.body();
+        let raw = self.node_to_markdown(body, 0);
+        collapse_blank_lines(&raw)
+    }
+
+    fn node_to_markdown(&self, node_id: NodeId, depth: usize) -> String {
+        if depth > 128 {
+            return self.text_content(node_id);
+        }
+        match &self.nodes[node_id].kind {
+            NodeKind::Text(t) => t.clone(),
+            NodeKind::Document => {
+                let mut out = String::new();
+                for &child in &self.nodes[node_id].children {
+                    out.push_str(&self.node_to_markdown(child, depth + 1));
+                }
+                out
+            }
+            NodeKind::Element(el) => {
+                let tag = el.tag.as_str();
+                if matches!(
+                    tag,
+                    "script" | "style" | "noscript" | "link" | "meta" | "head" | "template" | "svg"
+                ) {
+                    return String::new();
+                }
+                if el.attr("hidden").is_some()
+                    || el.attr("aria-hidden").is_some_and(|v| v.eq_ignore_ascii_case("true"))
+                {
+                    return String::new();
+                }
+                let mut children = String::new();
+                let mut cells: Vec<String> = Vec::new();
+                let is_tr = tag == "tr";
+                for &child in &self.nodes[node_id].children {
+                    let piece = self.node_to_markdown(child, depth + 1);
+                    if is_tr && matches!(self.nodes[child].kind, NodeKind::Element(_)) {
+                        let trimmed = piece.trim().replace('\n', " ");
+                        if !trimmed.is_empty() {
+                            cells.push(trimmed);
+                        }
+                    }
+                    children.push_str(&piece);
+                }
+                match tag {
+                    "h1" => format!("\n# {}\n\n", children.trim()),
+                    "h2" => format!("\n## {}\n\n", children.trim()),
+                    "h3" => format!("\n### {}\n\n", children.trim()),
+                    "h4" => format!("\n#### {}\n\n", children.trim()),
+                    "h5" => format!("\n##### {}\n\n", children.trim()),
+                    "h6" => format!("\n###### {}\n\n", children.trim()),
+                    "p" => format!("\n{}\n\n", children.trim()),
+                    "br" => "\n".to_string(),
+                    "hr" => "\n---\n\n".to_string(),
+                    "strong" | "b" => {
+                        let t = children.trim();
+                        if t.is_empty() { String::new() } else { format!("**{t}**") }
+                    }
+                    "em" | "i" => {
+                        let t = children.trim();
+                        if t.is_empty() { String::new() } else { format!("*{t}*") }
+                    }
+                    "code" => {
+                        let t = children.trim();
+                        if t.is_empty() { String::new() } else { format!("`{t}`") }
+                    }
+                    "pre" => format!("\n```\n{}\n```\n\n", children.trim()),
+                    "blockquote" => {
+                        let quoted = children
+                            .trim()
+                            .lines()
+                            .map(|l| format!("> {l}"))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        format!("\n{quoted}\n\n")
+                    }
+                    "a" => {
+                        let label = children.trim();
+                        if let Some(href) = el.href().filter(|h| !h.trim().is_empty()) {
+                            if !label.is_empty() {
+                                return format!("[{label}]({})", href.trim());
+                            }
+                        }
+                        children
+                    }
+                    "img" => {
+                        let w = el.attr("width").and_then(|v| v.parse::<u32>().ok());
+                        let h = el.attr("height").and_then(|v| v.parse::<u32>().ok());
+                        if w.is_some_and(|px| px <= 2) && h.is_some_and(|px| px <= 2) {
+                            return String::new();
+                        }
+                        let src = el.src().unwrap_or("").trim();
+                        let alt = el.alt().unwrap_or("").trim();
+                        if src.is_empty() || (alt.is_empty() && src.starts_with("data:")) {
+                            String::new()
+                        } else {
+                            format!("![{alt}]({src})")
+                        }
+                    }
+                    "ul" | "ol" => format!("\n{children}\n"),
+                    "li" => {
+                        let ordered = self.nodes[node_id]
+                            .parent
+                            .and_then(|pid| self.nodes[pid].as_element())
+                            .is_some_and(|pe| pe.tag == "ol");
+                        let prefix = if ordered { "1. " } else { "- " };
+                        let t = children.trim();
+                        if t.is_empty() { String::new() } else { format!("{prefix}{t}\n") }
+                    }
+                    "table" => format!("\n{children}\n"),
+                    "tr" => {
+                        if cells.is_empty() {
+                            String::new()
+                        } else {
+                            format!("| {} |\n", cells.join(" | "))
+                        }
+                    }
+                    "div" | "section" | "article" | "main" | "aside" | "nav" | "header" | "footer" => {
+                        format!("\n{children}")
+                    }
+                    _ => children,
+                }
+            }
+        }
+    }
+
+    /// Build a compact ARIA-like interactive snapshot (`[e1]`, `[e2]`, ...) for pure-Rust tabs.
+    pub fn interactive_snapshot(&self, max_chars: usize) -> String {
+        let mut controls = Vec::new();
+        let mut ref_idx = 0usize;
+        for node in &self.nodes {
+            let Some(el) = node.as_element() else { continue };
+            if el.attr("hidden").is_some()
+                || el.attr("aria-hidden").is_some_and(|v| v.eq_ignore_ascii_case("true"))
+            {
+                continue;
+            }
+            let role = match el.tag.as_str() {
+                "a" if el.href().is_some() => "link",
+                "button" => "button",
+                "input" => {
+                    let ty = el.attr("type").unwrap_or("text");
+                    if ty.eq_ignore_ascii_case("hidden") {
+                        continue;
+                    }
+                    if ty.eq_ignore_ascii_case("submit") || ty.eq_ignore_ascii_case("button") {
+                        "button"
+                    } else if ty.eq_ignore_ascii_case("checkbox") {
+                        "checkbox"
+                    } else {
+                        "textbox"
+                    }
+                }
+                "textarea" => "textbox",
+                "select" => "combobox",
+                _ => continue,
+            };
+            ref_idx += 1;
+            let raw_name = el
+                .attr("aria-label")
+                .or_else(|| el.attr("placeholder"))
+                .or_else(|| el.attr("name"))
+                .map(str::to_string)
+                .unwrap_or_else(|| self.text_content(node.id));
+            let label: String = raw_name
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(80)
+                .collect();
+            let extra = if el.tag == "a" {
+                el.href()
+                    .map(|h| format!(" -> {}", h.chars().take(80).collect::<String>()))
+                    .unwrap_or_default()
+            } else if el.tag == "input"
+                && el.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("password"))
+            {
+                " (password)".to_string()
+            } else {
+                String::new()
+            };
+            controls.push(format!("[e{ref_idx}] {role} \"{label}\"{extra}"));
+            if controls.len() >= 120 {
+                break;
+            }
+        }
+        let mut out = String::new();
+        if !controls.is_empty() {
+            out.push_str("Interactive elements:\n");
+            for line in controls {
+                if out.len() + line.len() + 1 > max_chars {
+                    out.push_str("...(elements truncated)\n");
+                    break;
+                }
+                out.push_str(&line);
+                out.push('\n');
+            }
+            out.push('\n');
+        }
+        let remaining = max_chars.saturating_sub(out.len());
+        if remaining > 32 {
+            let md = self.to_markdown();
+            let snippet: String = md.chars().take(remaining).collect();
+            out.push_str(&snippet);
+            if md.chars().count() > remaining {
+                out.push_str("\n...(content truncated)");
+            }
+        }
+        out
+    }
+}
+
+fn collapse_blank_lines(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut blank_run = 0usize;
+    for line in raw.lines() {
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 && !out.is_empty() {
+                out.push('\n');
+            }
+        } else {
+            blank_run = 0;
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+    }
+    out.trim().to_string()
 }
 
 impl Default for Document {
@@ -479,10 +713,11 @@ impl<'a> HtmlParser<'a> {
             .doc
             .add_node(parent, NodeKind::Element(ElementData { tag: tag.clone(), attrs }));
 
+        const MAX_PARSER_NESTING_DEPTH: usize = 511;
         if !self_closing && !is_void_element(&tag) {
             if is_raw_text_element(&tag) {
                 self.consume_raw_text(&tag, node_id);
-            } else {
+            } else if self.stack.len() < MAX_PARSER_NESTING_DEPTH {
                 self.stack.push(node_id);
             }
         }
@@ -664,5 +899,22 @@ mod tests {
         let doc = parse_html(html);
         assert_eq!(doc.title().as_deref(), Some("Azərbaycan · Rust"));
         assert_eq!(doc.inline_stylesheets().len(), 1);
+    }
+
+    #[test]
+    fn converts_dom_to_markdown_and_caps_deep_nesting() {
+        let html = r#"<html><body><h1>Guide</h1><p>Read <strong>Samarium</strong> at <a href="https://example.com">Docs</a>.</p><ul><li>Fast</li><li>Safe</li></ul><img src="https://tracker/p.gif" width="1" height="1"></body></html>"#;
+        let doc = parse_html(html);
+        let md = doc.to_markdown();
+        assert!(md.contains("# Guide"));
+        assert!(md.contains("**Samarium**"));
+        assert!(md.contains("[Docs](https://example.com)"));
+        assert!(md.contains("- Fast"));
+        assert!(!md.contains("tracker/p.gif"));
+
+        // 700 nested divs must flatten safely without overflowing
+        let deep = format!("{}{}{}", "<div>".repeat(700), "Deep Text", "</div>".repeat(700));
+        let deep_doc = parse_html(&deep);
+        assert!(deep_doc.to_markdown().contains("Deep Text"));
     }
 }

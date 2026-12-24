@@ -9,6 +9,7 @@ use std::collections::HashMap;
 #[derive(Debug, Default)]
 pub struct RenderInteraction {
     pub clicked_link: Option<String>,
+    pub middle_clicked_link: Option<String>,
     pub hovered_link: Option<String>,
     pub form_submit: Option<String>,
 }
@@ -295,8 +296,19 @@ pub fn paint_page(
         None
     };
 
+    let middle_clicked_link = if response.middle_clicked() {
+        response.interact_pointer_pos().and_then(|p| {
+            layout
+                .hit_test_link(p.x - origin.x, p.y - origin.y)
+                .map(str::to_string)
+        })
+    } else {
+        None
+    };
+
     RenderInteraction {
         clicked_link,
+        middle_clicked_link,
         hovered_link,
         form_submit,
     }

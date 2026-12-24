@@ -43,6 +43,9 @@ pub enum WebViewIpcEvent {
     AdBlocked { tab_id: u64, delta: usize },
     AudioState { tab_id: u64, playing: bool },
     FindCount { count: usize },
+    OpenNewTab { tab_id: u64, url: String },
+    RpcResult { req_id: u64, ok: bool, value: String },
+    PageSummary { tab_id: u64, title: String, url: String, markdown: String },
 }
 
 /// Builds the cached `document_start` WebView2 Shield + Telemetry script once per process.
@@ -148,15 +151,47 @@ fn build_webview_init_script(
     return false;
   }}
 
-  // 1. Intercept fetch()
+  // 1. Intercept fetch() (+ capture compact network log for MCP diagnostics)
+  window.__samariumConsole = window.__samariumConsole || [];
+  window.__samariumNet = window.__samariumNet || [];
+  function pushRing(arr, item, max) {{
+    arr.push(item);
+    if (arr.length > max) arr.splice(0, arr.length - max);
+  }}
+  ['log', 'warn', 'error'].forEach(function(lvl) {{
+    const orig = console[lvl];
+    if (typeof orig === 'function') {{
+      console[lvl] = function() {{
+        try {{
+          const msg = Array.prototype.slice.call(arguments).map(function(a) {{
+            if (typeof a === 'string') return a;
+            try {{ return JSON.stringify(a); }} catch (_) {{ return String(a); }}
+          }}).join(' ').slice(0, 500);
+          pushRing(window.__samariumConsole, {{ level: lvl, message: msg }}, 150);
+        }} catch (_) {{}}
+        return orig.apply(this, arguments);
+      }};
+    }}
+  }});
+
   const origFetch = window.fetch;
   if (typeof origFetch === 'function') {{
     window.fetch = function(input, init) {{
       const url = typeof input === 'string' ? input : (input && input.url) || '';
+      const method = (init && init.method) || (input && input.method) || 'GET';
       if (isBlockedUrl(url)) {{
+        pushRing(window.__samariumNet, {{ kind: 'fetch', method: method, url: url.slice(0, 260), status: 0, blocked: true }}, 150);
         return Promise.resolve(new Response('', {{ status: 204, statusText: 'Blocked by Samarium' }}));
       }}
-      return origFetch.apply(this, arguments);
+      const p = origFetch.apply(this, arguments);
+      try {{
+        p.then(function(r) {{
+          pushRing(window.__samariumNet, {{ kind: 'fetch', method: method, url: url.slice(0, 260), status: r ? r.status : 0, blocked: false }}, 150);
+        }}, function() {{
+          pushRing(window.__samariumNet, {{ kind: 'fetch', method: method, url: url.slice(0, 260), status: -1, blocked: false }}, 150);
+        }});
+      }} catch (_) {{}}
+      return p;
     }};
   }}
 
@@ -164,12 +199,23 @@ fn build_webview_init_script(
   const origXhrOpen = XMLHttpRequest.prototype.open;
   const origXhrSend = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.open = function(method, url) {{
-    this.__samariumBlocked = isBlockedUrl(typeof url === 'string' ? url : String(url || ''));
-    if (this.__samariumBlocked) return;
+    const urlStr = typeof url === 'string' ? url : String(url || '');
+    this.__samariumBlocked = isBlockedUrl(urlStr);
+    this.__samariumReq = {{ method: String(method || 'GET'), url: urlStr.slice(0, 260) }};
+    if (this.__samariumBlocked) {{
+      pushRing(window.__samariumNet, {{ kind: 'xhr', method: this.__samariumReq.method, url: this.__samariumReq.url, status: 0, blocked: true }}, 150);
+      return;
+    }}
     return origXhrOpen.apply(this, arguments);
   }};
   XMLHttpRequest.prototype.send = function() {{
     if (this.__samariumBlocked) return;
+    if (this.__samariumReq) {{
+      const info = this.__samariumReq;
+      this.addEventListener('loadend', function() {{
+        pushRing(window.__samariumNet, {{ kind: 'xhr', method: info.method, url: info.url, status: this.status || 0, blocked: false }}, 150);
+      }}, {{ once: true }});
+    }}
     return origXhrSend.apply(this, arguments);
   }};
 
@@ -210,7 +256,7 @@ fn build_webview_init_script(
     return origInsert.call(this, child, ref);
   }};
 
-  // 6. Surgical Cosmetic CSS Ad-Hiding (EasyList / uBlock Origin safe selectors —
+  // 6. Surgical Cosmetic CSS Ad-Hiding (EasyList / uBlock Origin safe selectors â€”
   // NEVER uses substring [id*="ad-container"] or [class*="ad-"] which break #masthead-container etc.)
   const COSMETIC_CSS = `
     ins.adsbygoogle, [id^="google_ads_iframe"], [id^="div-gpt-ad"], [data-google-query-id],
@@ -250,7 +296,7 @@ fn build_webview_init_script(
     window.__samariumAdblockEnabled = !!enabled;
     if (Array.isArray(allowlist)) window.__samariumAllowlist = allowlist;
     if (Array.isArray(customRules)) window.__samariumCustomRules = customRules;
-    syncCosmeticStyle();
+  syncCosmeticStyle();
   }};
 
   window.__samariumSetMuted = function(muted) {{
@@ -313,7 +359,7 @@ fn build_webview_init_script(
 
   function cleanAdsAndYoutube() {{
     if (window.__samariumAdblockEnabled && !isSiteAllowlisted()) {{
-      syncCosmeticStyle();
+  syncCosmeticStyle();
       const frames = document.querySelectorAll('iframe[src]');
       for (let i = 0; i < frames.length; i++) {{
         if (isBlockedUrl(frames[i].src)) frames[i].remove();
@@ -337,6 +383,340 @@ fn build_webview_init_script(
     }}
     rejectCookieBanners();
   }}
+
+  // 8. Stack-safe DOM-to-Markdown, ARIA Snapshot (e1/e2 refs) & Bidirectional MCP RPC Bridge
+  function isNodeHidden(el) {{
+    if (!el || el.nodeType !== 1) return false;
+    if (el.hidden || el.getAttribute('aria-hidden') === 'true') return true;
+    try {{
+      const st = window.getComputedStyle(el);
+      if (st && (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0')) return true;
+    }} catch (_) {{}}
+    return false;
+  }}
+
+  window.__samariumToMarkdown = function(maxChars) {{
+    const cap = maxChars || 12000;
+    function toMd(el, depth, children, cells) {{
+      if (!el) return '';
+      if (el.nodeType === 3) return el.textContent || '';
+      if (el.nodeType !== 1) return '';
+      if (depth === 128) {{
+        const stack = [{{ node: el, kids: el.childNodes || [], index: 0, children: '', cells: [] }}];
+        while (stack.length) {{
+          const frame = stack[stack.length - 1];
+          if (frame.index < frame.kids.length) {{
+            const child = frame.kids[frame.index++];
+            if (child.nodeType === 3) frame.children += child.textContent || '';
+            else if (child.nodeType === 1) stack.push({{ node: child, kids: child.childNodes || [], index: 0, children: '', cells: [] }});
+            continue;
+          }}
+          const out = toMd(frame.node, -1, frame.children, frame.cells);
+          stack.pop();
+          if (!stack.length) return out;
+          const parent = stack[stack.length - 1];
+          parent.children += out;
+          parent.cells.push(out);
+        }}
+      }}
+      const tag = (el.tagName || '').toLowerCase();
+      if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'link' || tag === 'meta' || tag === 'template' || tag === 'svg') return '';
+      if (isNodeHidden(el)) return '';
+      if (depth !== -1) {{
+        children = '';
+        cells = tag === 'tr' ? [] : null;
+        const cn = el.childNodes || [];
+        for (let i = 0; i < cn.length; i++) {{
+          const converted = toMd(cn[i], depth + 1);
+          children += converted;
+          if (cells && cn[i].nodeType === 1) cells.push(converted);
+        }}
+      }}
+      children = children.replace(/\n{{3,}}/g, '\n\n');
+      switch (tag) {{
+        case 'h1': return '\n# ' + children.trim() + '\n\n';
+        case 'h2': return '\n## ' + children.trim() + '\n\n';
+        case 'h3': return '\n### ' + children.trim() + '\n\n';
+        case 'h4': return '\n#### ' + children.trim() + '\n\n';
+        case 'h5': return '\n##### ' + children.trim() + '\n\n';
+        case 'h6': return '\n###### ' + children.trim() + '\n\n';
+        case 'p': return '\n' + children.trim() + '\n\n';
+        case 'br': return '\n';
+        case 'hr': return '\n---\n\n';
+        case 'strong': case 'b': return children.trim() ? '**' + children.trim() + '**' : '';
+        case 'em': case 'i': return children.trim() ? '*' + children.trim() + '*' : '';
+        case 'code': return children.trim() ? '`' + children.trim() + '`' : '';
+        case 'pre': return '\n```\n' + children.trim() + '\n```\n\n';
+        case 'blockquote': return '\n> ' + children.trim().replace(/\n/g, '\n> ') + '\n\n';
+        case 'a': {{
+          const href = el.href || el.getAttribute('href') || '';
+          if (href && children.trim()) return '[' + children.trim() + '](' + href + ')';
+          return children;
+        }}
+        case 'img': {{
+          const w = el.naturalWidth || el.width || 0;
+          const h = el.naturalHeight || el.height || 0;
+          if (w > 0 && w <= 2 && h > 0 && h <= 2) return '';
+          const src = el.getAttribute('src') || '';
+          const alt = (el.getAttribute('alt') || '').trim();
+          if (!src || (!alt && src.startsWith('data:'))) return '';
+          return '![' + alt + '](' + src + ')';
+        }}
+        case 'ul': case 'ol': return '\n' + children + '\n';
+        case 'li': {{
+          const lp = el.parentNode;
+          const ord = lp && lp.tagName && lp.tagName.toLowerCase() === 'ol';
+          const t = children.trim();
+          return t ? (ord ? '1. ' : '- ') + t + '\n' : '';
+        }}
+        case 'table': return '\n' + children + '\n';
+        case 'tr': {{
+          const clean = (cells || []).map(function(c) {{ return c.trim().replace(/\n/g, ' '); }}).filter(Boolean);
+          return clean.length ? '| ' + clean.join(' | ') + ' |\n' : '';
+        }}
+        case 'div': case 'section': case 'article': case 'main': case 'aside': case 'nav': case 'header': case 'footer':
+          return '\n' + children;
+        default: return children;
+      }}
+    }}
+    const body = document.body || document.documentElement;
+    if (!body) return '';
+    let md = toMd(body, 0).replace(/\n{{3,}}/g, '\n\n').trim();
+    if (md.length > cap) md = md.slice(0, cap) + '\n...(truncated)';
+    return md;
+  }};
+
+  window.__samariumSnapshot = function(maxChars) {{
+    const cap = maxChars || 4000;
+    const prev = document.querySelectorAll('[data-samarium-ref]');
+    for (let i = 0; i < prev.length; i++) prev[i].removeAttribute('data-samarium-ref');
+    const selector = 'a[href], button, input:not([type="hidden"]), textarea, select, [role="button"], [role="link"], [role="textbox"], [role="checkbox"], [role="tab"], [contenteditable="true"]';
+    const els = document.querySelectorAll(selector);
+    const lines = [];
+    let idx = 0;
+    for (let i = 0; i < els.length && idx < 150; i++) {{
+      const el = els[i];
+      if (isNodeHidden(el)) continue;
+      const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      if (rect && rect.width === 0 && rect.height === 0) continue;
+      idx += 1;
+      const refId = 'e' + idx;
+      el.setAttribute('data-samarium-ref', refId);
+      const tag = (el.tagName || '').toLowerCase();
+      let role = el.getAttribute('role') || '';
+      if (!role) {{
+        if (tag === 'a') role = 'link';
+        else if (tag === 'button') role = 'button';
+        else if (tag === 'select') role = 'combobox';
+        else if (tag === 'textarea') role = 'textbox';
+        else if (tag === 'input') {{
+          const ty = (el.type || 'text').toLowerCase();
+          role = (ty === 'submit' || ty === 'button') ? 'button' : (ty === 'checkbox' ? 'checkbox' : (ty === 'radio' ? 'radio' : 'textbox'));
+        }} else role = 'control';
+      }}
+      let name = el.getAttribute('aria-label') || el.getAttribute('placeholder') || '';
+      if (!name && el.id) {{
+        const lbl = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+        if (lbl) name = lbl.innerText || lbl.textContent || '';
+      }}
+      if (!name) name = el.innerText || el.textContent || el.getAttribute('title') || el.getAttribute('name') || '';
+      name = String(name).replace(/\s+/g, ' ').trim().slice(0, 80);
+      let state = '';
+      if (tag === 'input' || tag === 'textarea') {{
+        const ty = (el.type || 'text').toLowerCase();
+        if (ty === 'password') state = ' (password)';
+        else if (ty === 'checkbox' || ty === 'radio') state = el.checked ? ' [checked]' : ' [unchecked]';
+        else if (el.value) state = ' val="' + String(el.value).slice(0, 60) + '"';
+      }} else if (tag === 'a' && el.href) {{
+        state = ' -> ' + String(el.href).slice(0, 80);
+      }}
+      lines.push('[' + refId + '] ' + role + ' "' + name + '"' + state);
+    }}
+    let out = 'Title: ' + String(document.title || '').slice(0, 256) + '\nURL: ' + String(location.href || '').slice(0, 256) + '\n\n';
+    if (lines.length) {{
+      out += 'Interactive Elements:\n';
+      for (let i = 0; i < lines.length; i++) {{
+        if (out.length + lines[i].length + 2 > cap) {{
+          out += '...(elements truncated)\n';
+          break;
+        }}
+        out += lines[i] + '\n';
+      }}
+      out += '\n';
+    }}
+    const rem = cap - out.length;
+    if (rem > 40) {{
+      const md = window.__samariumToMarkdown(rem);
+      out += 'Page Content:\n' + md;
+    }}
+    return out;
+  }};
+
+  function resolveTarget(target) {{
+    if (!target) return null;
+    const t = String(target).trim();
+    if (/^e\d+$/i.test(t)) {{
+      return document.querySelector('[data-samarium-ref="' + t.toLowerCase() + '"]');
+    }}
+    return document.querySelector(t);
+  }}
+
+  function setInputVal(el, text, clearFirst) {{
+    const tag = (el.tagName || '').toLowerCase();
+    const nextVal = clearFirst ? text : (String(el.value || '') + text);
+    if (tag === 'input' || tag === 'textarea') {{
+      const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+      if (desc && desc.set) desc.set.call(el, nextVal);
+      else el.value = nextVal;
+      el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+    }} else if (el.isContentEditable) {{
+      if (clearFirst) el.innerText = text;
+      else el.innerText = (el.innerText || '') + text;
+      el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+    }}
+  }}
+
+  window.__samariumRpc = function(reqId, kind, payload) {{
+    function reply(ok, val) {{
+      postIpc({{ type: 'rpc_result', id: reqId, ok: !!ok, value: String(val == null ? '' : val) }});
+    }}
+    try {{
+      if (kind === 'snapshot') {{
+        reply(true, window.__samariumSnapshot(payload && payload.max_chars));
+      }} else if (kind === 'markdown') {{
+        reply(true, window.__samariumToMarkdown(payload && payload.max_chars));
+      }} else if (kind === 'console') {{
+        reply(true, JSON.stringify(window.__samariumConsole || [], null, 2));
+      }} else if (kind === 'network') {{
+        reply(true, JSON.stringify(window.__samariumNet || [], null, 2));
+      }} else if (kind === 'click') {{
+        const el = resolveTarget(payload.target);
+        if (!el) return reply(false, 'Element not found (take a fresh samarium_snapshot if page changed): ' + payload.target);
+        if (el.scrollIntoView) el.scrollIntoView({{ block: 'center', behavior: 'instant' }});
+        el.click();
+        reply(true, 'Clicked ' + payload.target + ' (<' + (el.tagName || '').toLowerCase() + '>)');
+      }} else if (kind === 'type') {{
+        const el = resolveTarget(payload.target);
+        if (!el) return reply(false, 'Element not found: ' + payload.target);
+        if (el.scrollIntoView) el.scrollIntoView({{ block: 'center', behavior: 'instant' }});
+        el.focus();
+        setInputVal(el, String(payload.text || ''), payload.clear_first !== false);
+        if (payload.submit) {{
+          if (el.form && typeof el.form.requestSubmit === 'function') el.form.requestSubmit();
+          else if (el.form) el.form.submit();
+          else el.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', code: 'Enter', bubbles: true }}));
+        }}
+        reply(true, 'Typed into ' + payload.target);
+      }} else if (kind === 'fill_form') {{
+        const fields = payload.fields || [];
+        let lastEl = null;
+        for (let i = 0; i < fields.length; i++) {{
+          const el = resolveTarget(fields[i][0]);
+          if (!el) return reply(false, 'Form field not found: ' + fields[i][0]);
+          el.focus();
+          setInputVal(el, String(fields[i][1] || ''), true);
+          lastEl = el;
+        }}
+        if (payload.submit && lastEl) {{
+          if (lastEl.form && typeof lastEl.form.requestSubmit === 'function') lastEl.form.requestSubmit();
+          else if (lastEl.form) lastEl.form.submit();
+        }}
+        reply(true, 'Filled ' + fields.length + ' form field(s)');
+      }} else if (kind === 'press_key') {{
+        const el = payload.target ? resolveTarget(payload.target) : (document.activeElement || document.body);
+        if (!el) return reply(false, 'Target element not found: ' + payload.target);
+        if (el.focus) el.focus();
+        const k = String(payload.key || 'Enter');
+        el.dispatchEvent(new KeyboardEvent('keydown', {{ key: k, bubbles: true, cancelable: true }}));
+        el.dispatchEvent(new KeyboardEvent('keyup', {{ key: k, bubbles: true, cancelable: true }}));
+        if (k === 'Enter' && el.form) {{
+          if (typeof el.form.requestSubmit === 'function') el.form.requestSubmit();
+          else el.form.submit();
+        }}
+        reply(true, 'Pressed key: ' + k);
+      }} else if (kind === 'select_option') {{
+        const el = resolveTarget(payload.target);
+        if (!el || (el.tagName || '').toLowerCase() !== 'select') return reply(false, '<select> not found: ' + payload.target);
+        const want = String(payload.value || '');
+        let matched = false;
+        for (let i = 0; i < el.options.length; i++) {{
+          const opt = el.options[i];
+          if (opt.value === want || (opt.text || '').trim() === want) {{
+            el.selectedIndex = i;
+            matched = true;
+            break;
+          }}
+        }}
+        if (!matched) return reply(false, 'Option not found: ' + want);
+        el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+        el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+        reply(true, 'Selected option: ' + want);
+      }} else if (kind === 'wait_for') {{
+        const deadline = Date.now() + (payload.timeout_ms || 10000);
+        const check = function() {{
+          const selOk = !payload.selector || !!document.querySelector(payload.selector);
+          const txtOk = !payload.text || ((document.body && document.body.innerText) || '').includes(payload.text);
+          if (selOk && txtOk) {{
+            return reply(true, 'Condition matched');
+          }}
+          if (Date.now() >= deadline) {{
+            return reply(false, 'Timed out waiting for condition');
+          }}
+          setTimeout(check, 100);
+        }};
+        check();
+      }} else if (kind === 'eval_js') {{
+        const code = String(payload.code || '');
+        let settled = false;
+        const timer = setTimeout(function() {{
+          if (!settled) {{ settled = true; reply(false, 'JS evaluation timed out'); }}
+        }}, payload.timeout_ms || 5000);
+        const finish = function(ok, res) {{
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (!ok) return reply(false, res && res.message ? res.message : String(res));
+          if (res === undefined) return reply(true, 'undefined');
+          if (res === null) return reply(true, 'null');
+          if (typeof res === 'string') return reply(true, res);
+          try {{ reply(true, JSON.stringify(res, null, 2)); }} catch (_) {{ reply(true, String(res)); }}
+        }};
+        try {{
+          const val = (0, eval)(code);
+          if (val && typeof val.then === 'function') {{
+            val.then(function(v) {{ finish(true, v); }}, function(e) {{ finish(false, e); }});
+          }} else {{
+            finish(true, val);
+          }}
+        }} catch (e) {{
+          finish(false, e);
+        }}
+      }} else {{
+        reply(false, 'Unknown RPC kind: ' + kind);
+      }}
+    }} catch (err) {{
+      reply(false, err && err.message ? err.message : String(err));
+    }}
+  }};
+
+  // Periodically sync active page title/URL/Markdown to Samarium for Multi-AI Sidebar & Web Clipper
+  let lastSummaryKey = '';
+  function publishPageSummary() {{
+    try {{
+      const title = String(document.title || '').slice(0, 256);
+      const href = String(location.href || '');
+      const md = window.__samariumToMarkdown(12000);
+      const key = title + '|' + href + '|' + md.length;
+      if (key !== lastSummaryKey && href && !href.startsWith('about:')) {{
+        lastSummaryKey = key;
+        postIpc({{ type: 'page_summary', title: title, url: href, markdown: md }});
+      }}
+    }} catch (_) {{}}
+  }}
+  setInterval(publishPageSummary, 2500);
+  window.addEventListener('load', function() {{ setTimeout(publishPageSummary, 500); }}, {{ once: true }});
 
   syncCosmeticStyle();
   if (document.readyState === 'loading') {{
@@ -644,6 +1024,7 @@ impl WebViewHost {
             &plugins_vec,
         );
         let ipc_tx = self.ipc_tx.clone();
+        let ipc_tx_new_win = self.ipc_tx.clone();
 
         let builder = WebViewBuilder::with_web_context(&mut self.web_context)
             .with_url(url)
@@ -667,6 +1048,23 @@ impl WebViewHost {
                                 let count = val["count"].as_u64().unwrap_or(0) as usize;
                                 let _ = tx.send(WebViewIpcEvent::FindCount { count });
                             }
+                            "rpc_result" => {
+                                let req_id = val["id"].as_u64().unwrap_or(0);
+                                let ok = val["ok"].as_bool().unwrap_or(false);
+                                let value = val["value"].as_str().unwrap_or("").to_string();
+                                let _ = tx.send(WebViewIpcEvent::RpcResult { req_id, ok, value });
+                            }
+                            "page_summary" => {
+                                let title = val["title"].as_str().unwrap_or("").to_string();
+                                let url = val["url"].as_str().unwrap_or("").to_string();
+                                let markdown = val["markdown"].as_str().unwrap_or("").to_string();
+                                let _ = tx.send(WebViewIpcEvent::PageSummary {
+                                    tab_id,
+                                    title,
+                                    url,
+                                    markdown,
+                                });
+                            }
                             _ => {}
                         }
                     }
@@ -688,7 +1086,15 @@ impl WebViewHost {
                         return false;
                     }
                 }
-                true
+                if popup_url.starts_with("http://") || popup_url.starts_with("https://") {
+                    if let Some(tx) = &ipc_tx_new_win {
+                        let _ = tx.send(WebViewIpcEvent::OpenNewTab {
+                            tab_id,
+                            url: popup_url,
+                        });
+                    }
+                }
+                false
             });
 
         #[cfg(target_os = "windows")]
@@ -830,28 +1236,22 @@ impl WebViewHost {
         }
     }
 
-    pub fn click_selector(&self, tab_id: u64, selector: &str) {
-        if let Some(managed) = self.views.get(&tab_id) {
-            let s_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string());
-            let js = format!("var el=document.querySelector({s_json}); if(el){{ el.click(); }}");
-            let _ = managed.webview.evaluate_script(&js);
-        }
-    }
-
-    pub fn type_selector(&self, tab_id: u64, selector: &str, text: &str, submit: bool) {
-        if let Some(managed) = self.views.get(&tab_id) {
-            let s_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string());
-            let t_json = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string());
-            let submit_js = if submit {
-                "if(el.form) el.form.submit(); else el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));"
-            } else {
-                ""
-            };
-            let js = format!(
-                "var el=document.querySelector({s_json}); if(el){{ el.focus(); el.value={t_json}; el.dispatchEvent(new Event('input',{{bubbles:true}})); {submit_js} }}"
-            );
-            let _ = managed.webview.evaluate_script(&js);
-        }
+    pub fn dispatch_rpc(
+        &self,
+        tab_id: u64,
+        req_id: u64,
+        kind: &str,
+        payload: &serde_json::Value,
+    ) -> bool {
+        let Some(managed) = self.views.get(&tab_id) else {
+            return false;
+        };
+        let k_json = serde_json::to_string(kind).unwrap_or_else(|_| "\"\"".to_string());
+        let p_json = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string());
+        let js = format!(
+            "if (window.__samariumRpc) {{ window.__samariumRpc({req_id}, {k_json}, {p_json}); }} else if (window.ipc) {{ window.ipc.postMessage(JSON.stringify({{ type: 'rpc_result', id: {req_id}, ok: false, value: 'Samarium RPC bridge not initialized on this page yet' }})); }}"
+        );
+        managed.webview.evaluate_script(&js).is_ok()
     }
 
     pub fn scroll_page(&self, tab_id: u64, delta_y: i32) {

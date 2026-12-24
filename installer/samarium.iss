@@ -5,8 +5,8 @@
 [Setup]
 AppId={{B8F5C321-0A64-5D2C-9E72-SAMARIUM0101}
 AppName=Samarium Browser
-AppVersion=1.1.1
-AppVerName=Samarium Browser 1.1.1
+AppVersion=1.2.0
+AppVerName=Samarium Browser 1.2.0
 AppPublisher=Samarium Contributors
 AppPublisherURL=https://github.com/FaridBairamli/samarium-browser
 AppSupportURL=https://github.com/FaridBairamli/samarium-browser/issues
@@ -24,15 +24,15 @@ ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
 RestartApplications=no
 OutputDir=..\dist
-OutputBaseFilename=Samarium-Setup-1.1.1
+OutputBaseFilename=Samarium-Setup-1.2.0
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
-VersionInfoVersion=1.1.1.0
+VersionInfoVersion=1.2.0.0
 VersionInfoCompany=Samarium Contributors
 VersionInfoDescription=Samarium Browser Setup
 VersionInfoProductName=Samarium Browser
-VersionInfoProductVersion=1.1.1
+VersionInfoProductVersion=1.2.0
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
