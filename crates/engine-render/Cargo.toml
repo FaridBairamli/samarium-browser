@@ -10,3 +10,4 @@ engine-css.workspace = true
 engine-layout.workspace = true
 egui.workspace = true
 image.workspace = true
+resvg.workspace = true

@@ -38,6 +38,146 @@ const AUTO_WEBVIEW_DOMAINS: &[&str] = &[
 #[cfg(target_os = "windows")]
 const LOW_RAM_ARGS: &str = "--process-per-site --renderer-process-limit=2 --disable-background-networking --disable-gpu-shader-disk-cache --js-flags=--max-old-space-size=256";
 
+#[derive(Debug, Clone, Default)]
+pub struct PersonaConfig {
+    pub profile_name: String,
+    pub proxy: String,
+    pub timezone: String,
+    pub anti_fingerprinting: bool,
+    pub fingerprint_seed: u32,
+    pub cdp_port: u16,
+}
+
+impl PersonaConfig {
+    pub fn effective_seed(&self) -> u32 {
+        if self.fingerprint_seed != 0 {
+            return self.fingerprint_seed;
+        }
+        // Deterministic FNV-1a 32-bit hash of profile name so each profile has a stable default seed
+        let mut h: u32 = 2166136261;
+        for b in self.profile_name.as_bytes() {
+            h ^= *b as u32;
+            h = h.wrapping_mul(16777619);
+        }
+        h.max(1)
+    }
+
+    pub fn sanitized_profile_dir(&self) -> String {
+        let clean: String = self
+            .profile_name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if clean.is_empty() || clean.eq_ignore_ascii_case("default") {
+            "webview2".to_string()
+        } else {
+            format!("webview2_{clean}")
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn build_browser_args(&self) -> String {
+        let mut args = String::from(LOW_RAM_ARGS);
+        let proxy = self.proxy.trim();
+        if !proxy.is_empty() && !proxy.contains(['"', '\r', '\n', ' ']) {
+            args.push_str(&format!(" --proxy-server={proxy}"));
+        }
+        if self.cdp_port > 0 {
+            args.push_str(&format!(" --remote-debugging-port={}", self.cdp_port));
+        }
+        args
+    }
+}
+
+fn build_anti_fingerprint_script(enabled: bool, seed: u32, timezone: &str) -> String {
+    let tz_clean = timezone.trim();
+    let tz_json = serde_json::to_string(tz_clean).unwrap_or_else(|_| "\"\"".to_string());
+    if !enabled && tz_clean.is_empty() {
+        return String::new();
+    }
+    format!(
+        r#"(function() {{
+  if (window.__samariumFpInstalled) return;
+  window.__samariumFpInstalled = true;
+  const FP_ENABLED = {enabled};
+  const TZ_OVERRIDE = {tz_json};
+  let s = ({seed} >>> 0) || 1337;
+  function nextRand() {{
+    s = (s + 0x6D2B79F5) >>> 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }}
+  function maskNative(fn, name) {{
+    try {{
+      Object.defineProperty(fn, 'toString', {{
+        value: function() {{ return 'function ' + name + '() {{ [native code] }}'; }},
+        configurable: true
+      }});
+    }} catch (_) {{}}
+    return fn;
+  }}
+  if (FP_ENABLED) {{
+    try {{
+      Object.defineProperty(navigator, 'webdriver', {{ get: maskNative(() => false, 'get webdriver'), configurable: true }});
+      const cores = [4, 8, 8, 12][Math.floor(nextRand() * 4)];
+      const mem = [4, 8, 8][Math.floor(nextRand() * 3)];
+      Object.defineProperty(navigator, 'hardwareConcurrency', {{ get: maskNative(() => cores, 'get hardwareConcurrency'), configurable: true }});
+      Object.defineProperty(navigator, 'deviceMemory', {{ get: maskNative(() => mem, 'get deviceMemory'), configurable: true }});
+    }} catch (_) {{}}
+    const noiseDelta = Math.floor(nextRand() * 3) + 1;
+    try {{
+      const origGetImageData = CanvasRenderingContext2D.prototype.getImageData;
+      CanvasRenderingContext2D.prototype.getImageData = maskNative(function() {{
+        const img = origGetImageData.apply(this, arguments);
+        if (img && img.data && img.data.length >= 4) {{
+          img.data[0] = (img.data[0] + noiseDelta) & 255;
+        }}
+        return img;
+      }}, 'getImageData');
+      const origToDataURL = HTMLCanvasElement.prototype.toDataURL;
+      HTMLCanvasElement.prototype.toDataURL = maskNative(function() {{
+        try {{
+          const ctx = this.getContext && this.getContext('2d');
+          if (ctx && this.width > 0 && this.height > 0) {{
+            const d = origGetImageData.call(ctx, 0, 0, 1, 1);
+            d.data[0] = (d.data[0] + noiseDelta) & 255;
+            ctx.putImageData(d, 0, 0);
+          }}
+        }} catch (_) {{}}
+        return origToDataURL.apply(this, arguments);
+      }}, 'toDataURL');
+    }} catch (_) {{}}
+    try {{
+      const origAudio = AudioBuffer.prototype.getChannelData;
+      const audioEps = (nextRand() - 0.5) * 1e-6;
+      AudioBuffer.prototype.getChannelData = maskNative(function() {{
+        const buf = origAudio.apply(this, arguments);
+        if (buf && buf.length > 0 && !this.__samariumAudioNoised) {{
+          this.__samariumAudioNoised = true;
+          buf[0] = buf[0] + audioEps;
+        }}
+        return buf;
+      }}, 'getChannelData');
+    }} catch (_) {{}}
+  }}
+  if (TZ_OVERRIDE) {{
+    try {{
+      const origResolved = Intl.DateTimeFormat.prototype.resolvedOptions;
+      Intl.DateTimeFormat.prototype.resolvedOptions = maskNative(function() {{
+        const opts = origResolved.apply(this, arguments);
+        opts.timeZone = TZ_OVERRIDE;
+        return opts;
+      }}, 'resolvedOptions');
+    }} catch (_) {{}}
+  }}
+}})();"#,
+        enabled = if enabled { "true" } else { "false" },
+        tz_json = tz_json,
+        seed = seed
+    )
+}
+
 #[derive(Debug, Clone)]
 pub enum WebViewIpcEvent {
     AdBlocked { tab_id: u64, delta: usize },
@@ -62,6 +202,7 @@ fn build_webview_init_script(
     custom_rules: &[String],
     zoom_percent: u32,
     plugins: &[browser_plugins::PluginManifest],
+    persona: &PersonaConfig,
 ) -> String {
     static BASE_SCRIPT: OnceLock<String> = OnceLock::new();
     let base = BASE_SCRIPT.get_or_init(|| {
@@ -823,13 +964,20 @@ fn build_webview_init_script(
 }})();"#
     );
 
+    let fp_script = build_anti_fingerprint_script(
+        persona.anti_fingerprinting,
+        persona.effective_seed(),
+        &persona.timezone,
+    );
+
     format!(
-        "window.__samariumAdblockEnabled = {};\nwindow.__samariumAutoRejectCookies = {};\nwindow.__samariumAllowlist = {};\nwindow.__samariumCustomRules = {};\n{}\n{}\n{}",
+        "window.__samariumAdblockEnabled = {};\nwindow.__samariumAutoRejectCookies = {};\nwindow.__samariumAllowlist = {};\nwindow.__samariumCustomRules = {};\n{}\n{}\n{}\n{}",
         if adblock_enabled { "true" } else { "false" },
         if auto_reject_cookies { "true" } else { "false" },
         allow_json,
         custom_json,
         zoom_css,
+        fp_script,
         base,
         plugin_runner
     )
@@ -866,12 +1014,13 @@ pub struct WebViewHost {
     allowlist: Arc<Mutex<Vec<String>>>,
     custom_rules: Arc<Mutex<Vec<String>>>,
     plugins: Arc<Mutex<Vec<browser_plugins::PluginManifest>>>,
+    persona: PersonaConfig,
     ipc_tx: Option<Sender<WebViewIpcEvent>>,
 }
 
 impl Default for WebViewHost {
     fn default() -> Self {
-        Self::new(true, true, Vec::new(), Vec::new(), None)
+        Self::new(true, true, Vec::new(), Vec::new(), PersonaConfig::default(), None)
     }
 }
 
@@ -881,10 +1030,12 @@ impl WebViewHost {
         auto_reject_cookies: bool,
         allowlist: Vec<String>,
         custom_rules: Vec<String>,
+        persona: PersonaConfig,
         ipc_tx: Option<Sender<WebViewIpcEvent>>,
     ) -> Self {
+        let subdir = persona.sanitized_profile_dir();
         let data_dir = directories::ProjectDirs::from("dev", "Samarium", "SamariumBrowser")
-            .map(|p| p.data_dir().join("webview2"));
+            .map(|p| p.data_dir().join(&subdir));
         Self {
             web_context: WebContext::new(data_dir),
             views: HashMap::new(),
@@ -893,8 +1044,21 @@ impl WebViewHost {
             allowlist: Arc::new(Mutex::new(allowlist)),
             custom_rules: Arc::new(Mutex::new(custom_rules)),
             plugins: Arc::new(Mutex::new(Vec::new())),
+            persona,
             ipc_tx,
         }
+    }
+
+    /// Switch to an isolated profile WebContext (cookies, localStorage, proxy, timezone, fingerprint seed, CDP port).
+    pub fn switch_persona(&mut self, persona: PersonaConfig) {
+        for (_, managed) in self.views.drain() {
+            let _ = managed.webview.set_visible(false);
+        }
+        let subdir = persona.sanitized_profile_dir();
+        let data_dir = directories::ProjectDirs::from("dev", "Samarium", "SamariumBrowser")
+            .map(|p| p.data_dir().join(&subdir));
+        self.web_context = WebContext::new(data_dir);
+        self.persona = persona;
     }
 
     pub fn sync_plugins(&self, plugins: &[browser_plugins::PluginManifest]) {
@@ -1022,6 +1186,7 @@ impl WebViewHost {
             &custom_vec,
             zoom_percent,
             &plugins_vec,
+            &self.persona,
         );
         let ipc_tx = self.ipc_tx.clone();
         let ipc_tx_new_win = self.ipc_tx.clone();
@@ -1098,7 +1263,9 @@ impl WebViewHost {
             });
 
         #[cfg(target_os = "windows")]
-        let builder = builder.with_additional_browser_args(LOW_RAM_ARGS);
+        let browser_args = self.persona.build_browser_args();
+        #[cfg(target_os = "windows")]
+        let builder = builder.with_additional_browser_args(&browser_args);
 
         let webview = builder
             .build_as_child(frame)

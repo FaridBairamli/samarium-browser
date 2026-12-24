@@ -1,5 +1,8 @@
-use engine_css::{Color, ComputedStyle, Dimension, Display, FlexDirection, StyledTree, TextAlign};
+use engine_css::{
+    Color, ComputedStyle, Dimension, Display, FlexDirection, GridTrack, StyledTree, TextAlign,
+};
 use engine_html::{Document, NodeId, NodeKind};
+use taffy::prelude as tf;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Rect {
@@ -232,8 +235,10 @@ impl<'a> LayoutContext<'a> {
 
         let mut cursor_y = inner_y;
 
-        if style.display == Display::Flex && style.flex_direction == FlexDirection::Row {
-            cursor_y += self.layout_flex_row(node_id, inner_x, cursor_y, inner_width, style.gap);
+        if style.display == Display::Grid
+            || (style.display == Display::Flex && style.flex_direction == FlexDirection::Row)
+        {
+            cursor_y += self.layout_taffy_container(node_id, &style, inner_x, cursor_y, inner_width);
         } else {
             let mut inline_buf: Vec<InlineItem> = Vec::new();
             if let Some(marker) = list_marker {
@@ -274,7 +279,7 @@ impl<'a> LayoutContext<'a> {
                     NodeKind::Element(_)
                         if matches!(
                             child_style.display,
-                            Display::Block | Display::Flex | Display::ListItem
+                            Display::Block | Display::Flex | Display::Grid | Display::ListItem
                         )
                 );
 
@@ -348,13 +353,14 @@ impl<'a> LayoutContext<'a> {
         style.margin.top + box_height + style.margin.bottom
     }
 
-    fn layout_flex_row(
+    /// Spec-compliant Flexbox & CSS Grid container layout powered by `taffy`.
+    fn layout_taffy_container(
         &mut self,
         node_id: NodeId,
+        container_style: &ComputedStyle,
         x: f32,
         y: f32,
         width: f32,
-        gap: f32,
     ) -> f32 {
         let visible_children: Vec<NodeId> = self
             .doc
@@ -378,18 +384,132 @@ impl<'a> LayoutContext<'a> {
             return 0.0;
         }
 
-        let count = visible_children.len() as f32;
-        let total_gap = gap * (count - 1.0).max(0.0);
-        let col_w = ((width - total_gap) / count).max(60.0);
+        let make_container_tf = || -> tf::Style {
+            let mut s = tf::Style {
+                size: tf::Size {
+                    width: tf::length(width),
+                    height: tf::auto(),
+                },
+                gap: tf::Size {
+                    width: tf::length(container_style.gap),
+                    height: tf::length(container_style.gap),
+                },
+                ..Default::default()
+            };
+            if container_style.display == Display::Grid {
+                s.display = tf::Display::Grid;
+                let tracks: Vec<tf::TrackSizingFunction> =
+                    if !container_style.grid_template_columns.is_empty() {
+                        container_style
+                            .grid_template_columns
+                            .iter()
+                            .map(|t| match *t {
+                                GridTrack::Fr(v) => tf::fr(v),
+                                GridTrack::Px(px) => tf::length(px),
+                                GridTrack::Auto => tf::auto(),
+                            })
+                            .collect()
+                    } else {
+                        vec![tf::fr(1.0_f32); visible_children.len().clamp(1, 4)]
+                    };
+                s.grid_template_columns = tracks;
+            } else {
+                s.display = tf::Display::Flex;
+                s.flex_direction = tf::FlexDirection::Row;
+                s.flex_wrap = if container_style.flex_wrap {
+                    tf::FlexWrap::Wrap
+                } else {
+                    tf::FlexWrap::NoWrap
+                };
+            }
+            s
+        };
 
-        let mut cur_x = x;
-        let mut max_h = 0.0f32;
-        for cid in visible_children {
-            let h = self.layout_block(cid, cur_x, y, col_w, None);
-            max_h = max_h.max(h);
-            cur_x += col_w + gap;
+        let make_child_tf = |cid: NodeId, measured_h: Option<f32>| -> tf::Style {
+            let cs = self.styled.style(cid);
+            let w = match cs.width {
+                Some(Dimension::Px(px)) => tf::length(px.max(20.0)),
+                Some(Dimension::Percent(pct)) => tf::percent(pct / 100.0),
+                _ => tf::auto(),
+            };
+            let h = match measured_h {
+                Some(mh) => tf::length(mh.max(1.0)),
+                None => tf::auto(),
+            };
+            tf::Style {
+                size: tf::Size {
+                    width: w,
+                    height: h,
+                },
+                flex_grow: if container_style.display == Display::Flex && cs.width.is_none() {
+                    1.0
+                } else {
+                    0.0
+                },
+                flex_shrink: 1.0,
+                ..Default::default()
+            }
+        };
+
+        // Pass 1: determine each child's track/flex width via taffy
+        let mut tree: tf::TaffyTree<()> = tf::TaffyTree::new();
+        let mut tf_children = Vec::with_capacity(visible_children.len());
+        for &cid in &visible_children {
+            if let Ok(leaf) = tree.new_leaf(make_child_tf(cid, None)) {
+                tf_children.push(leaf);
+            }
         }
-        max_h
+        let Ok(root) = tree.new_with_children(make_container_tf(), &tf_children) else {
+            return 0.0;
+        };
+        let avail = tf::Size {
+            width: tf::AvailableSpace::Definite(width),
+            height: tf::AvailableSpace::MaxContent,
+        };
+        let _ = tree.compute_layout(root, avail);
+
+        // Measure each child's actual content height at its assigned taffy width
+        let mut measured_heights = Vec::with_capacity(visible_children.len());
+        for (idx, &cid) in visible_children.iter().enumerate() {
+            let col_w = tree
+                .layout(tf_children[idx])
+                .map(|l| l.size.width)
+                .unwrap_or(width)
+                .max(40.0);
+            let saved_len = self.commands.len();
+            let h = self.layout_block(cid, 0.0, 0.0, col_w, None);
+            self.commands.truncate(saved_len);
+            measured_heights.push(h);
+        }
+
+        // Pass 2: re-run taffy with measured child heights so multi-row Grid & wrapped Flex never overlap
+        let mut tree2: tf::TaffyTree<()> = tf::TaffyTree::new();
+        let mut tf_children2 = Vec::with_capacity(visible_children.len());
+        for (idx, &cid) in visible_children.iter().enumerate() {
+            if let Ok(leaf) = tree2.new_leaf(make_child_tf(cid, Some(measured_heights[idx]))) {
+                tf_children2.push(leaf);
+            }
+        }
+        let Ok(root2) = tree2.new_with_children(make_container_tf(), &tf_children2) else {
+            return 0.0;
+        };
+        let _ = tree2.compute_layout(root2, avail);
+
+        let mut max_bottom = 0.0f32;
+        for (idx, &cid) in visible_children.iter().enumerate() {
+            if let Ok(lay) = tree2.layout(tf_children2[idx]) {
+                let cx = x + lay.location.x;
+                let cy = y + lay.location.y;
+                let cw = lay.size.width.max(40.0);
+                let h = self.layout_block(cid, cx, cy, cw, None);
+                max_bottom = max_bottom.max(lay.location.y + h);
+            }
+        }
+        if let Ok(root_lay) = tree2.layout(root2) {
+            max_bottom.max(root_lay.size.height)
+        } else {
+            max_bottom
+        }
     }
 
     fn collect_inline(&self, node_id: NodeId, out: &mut Vec<InlineItem>) {
@@ -893,5 +1013,30 @@ mod tests {
             matches!(c, DisplayCommand::TextRun { href: Some(h), .. } if h == "https://example.org")
         });
         assert!(link_cmd.is_some());
+    }
+
+    #[test]
+    fn lays_out_css_grid_columns_via_taffy() {
+        let html = r#"
+            <html><body>
+              <div style="display: grid; grid-template-columns: repeat(2, 1fr); gap: 20px; width: 600px;">
+                <div>LeftCol</div>
+                <div>RightCol</div>
+              </div>
+            </body></html>
+        "#;
+        let doc = parse_html(html);
+        let styled = compute_styles(&doc, &[parse_stylesheet("")]);
+        let layout = layout_document(&doc, &styled, 800.0);
+        let left = layout.commands.iter().find_map(|c| match c {
+            DisplayCommand::TextRun { rect, text, .. } if text.contains("LeftCol") => Some(*rect),
+            _ => None,
+        });
+        let right = layout.commands.iter().find_map(|c| match c {
+            DisplayCommand::TextRun { rect, text, .. } if text.contains("RightCol") => Some(*rect),
+            _ => None,
+        });
+        let (l, r) = (left.expect("LeftCol"), right.expect("RightCol"));
+        assert!(r.x > l.x + 200.0, "RightCol should sit in column 2 (l.x={}, r.x={})", l.x, r.x);
     }
 }

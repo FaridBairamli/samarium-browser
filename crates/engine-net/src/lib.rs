@@ -135,16 +135,29 @@ impl HttpClient {
         block_third_party_cookies: bool,
         block_private_network: bool,
     ) -> Self {
-        let client = Client::builder()
+        Self::with_full_config(doh, block_third_party_cookies, block_private_network, None)
+    }
+
+    pub fn with_full_config(
+        doh: DohProvider,
+        block_third_party_cookies: bool,
+        block_private_network: bool,
+        proxy_url: Option<&str>,
+    ) -> Self {
+        let mut builder = Client::builder()
             .timeout(Duration::from_secs(12))
             .connect_timeout(Duration::from_secs(6))
             .pool_max_idle_per_host(8)
             .tcp_nodelay(true)
             .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
             .redirect(reqwest::redirect::Policy::limited(10))
-            .user_agent(DEFAULT_USER_AGENT)
-            .build()
-            .expect("failed to initialize HTTP client");
+            .user_agent(DEFAULT_USER_AGENT);
+        if let Some(raw_proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(proxy) = reqwest::Proxy::all(raw_proxy) {
+                builder = builder.proxy(proxy);
+            }
+        }
+        let client = builder.build().expect("failed to initialize HTTP client");
         Self {
             client,
             doh,

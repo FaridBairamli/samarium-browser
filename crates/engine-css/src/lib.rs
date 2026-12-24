@@ -28,8 +28,16 @@ pub enum Display {
     Block,
     Inline,
     Flex,
+    Grid,
     ListItem,
     None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GridTrack {
+    Fr(f32),
+    Px(f32),
+    Auto,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +90,8 @@ pub struct ComputedStyle {
     pub max_width: Option<Dimension>,
     pub height: Option<Dimension>,
     pub flex_direction: FlexDirection,
+    pub flex_wrap: bool,
+    pub grid_template_columns: Vec<GridTrack>,
     pub gap: f32,
     pub preserve_whitespace: bool,
 }
@@ -109,6 +119,8 @@ impl Default for ComputedStyle {
             max_width: None,
             height: None,
             flex_direction: FlexDirection::Row,
+            flex_wrap: false,
+            grid_template_columns: Vec::new(),
             gap: 0.0,
             preserve_whitespace: false,
         }
@@ -621,7 +633,8 @@ fn apply_declaration(style: &mut ComputedStyle, decl: &Declaration, parent_font:
     match decl.property.as_str() {
         "display" => match val.to_ascii_lowercase().as_str() {
             "none" => style.display = Display::None,
-            "block" | "table" | "grid" => style.display = Display::Block,
+            "block" | "table" => style.display = Display::Block,
+            "grid" | "inline-grid" => style.display = Display::Grid,
             "inline" | "inline-block" => style.display = Display::Inline,
             "flex" | "inline-flex" => style.display = Display::Flex,
             "list-item" => style.display = Display::ListItem,
@@ -774,6 +787,13 @@ fn apply_declaration(style: &mut ComputedStyle, decl: &Declaration, parent_font:
             "row" | "row-reverse" => style.flex_direction = FlexDirection::Row,
             _ => {}
         },
+        "flex-wrap" => {
+            let lower = val.to_ascii_lowercase();
+            style.flex_wrap = lower.starts_with("wrap");
+        }
+        "grid-template-columns" => {
+            style.grid_template_columns = parse_grid_tracks(val, style.font_size);
+        }
         "gap" | "column-gap" | "row-gap" => {
             if let Some(v) = parse_length(val.split_whitespace().next().unwrap_or(val), style.font_size) {
                 style.gap = v.max(0.0);
@@ -988,6 +1008,47 @@ pub fn parse_color(val: &str) -> Option<Color> {
         "inherit" | "initial" => None,
         _ => None,
     }
+}
+
+fn parse_grid_tracks(raw: &str, font_size: f32) -> Vec<GridTrack> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Vec::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("repeat(").and_then(|s| s.strip_suffix(')')) {
+        if let Some((count_str, track_str)) = rest.split_once(',') {
+            if let Ok(count) = count_str.trim().parse::<usize>() {
+                let count = count.clamp(1, 24);
+                let single = parse_single_grid_track(track_str.trim(), font_size);
+                return vec![single; count];
+            }
+        }
+    }
+    lower
+        .split_whitespace()
+        .take(24)
+        .map(|tok| parse_single_grid_track(tok, font_size))
+        .collect()
+}
+
+fn parse_single_grid_track(tok: &str, font_size: f32) -> GridTrack {
+    if let Some(fr_str) = tok.strip_suffix("fr") {
+        if let Ok(v) = fr_str.trim().parse::<f32>() {
+            if v > 0.0 {
+                return GridTrack::Fr(v);
+            }
+        }
+    }
+    if let Some(px) = parse_length(tok, font_size) {
+        if px > 0.0 {
+            return GridTrack::Px(px);
+        }
+    }
+    if tok.starts_with("minmax(") {
+        return GridTrack::Fr(1.0);
+    }
+    GridTrack::Auto
 }
 
 #[cfg(test)]

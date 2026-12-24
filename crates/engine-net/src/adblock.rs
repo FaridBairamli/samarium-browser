@@ -190,9 +190,13 @@ pub const BLOCKED_PATH_PATTERNS: &[&str] = &[
 ];
 
 /// Curated EasyList / EasyPrivacy / uBlock Origin filter rules compiled into Brave's `adblock-rust` Engine.
-fn build_brave_engine(custom_rules: &[String]) -> Arc<BraveAdblockEngine> {
+fn build_brave_engine(custom_rules: &[String], subscription_rules: &[String]) -> Arc<BraveAdblockEngine> {
     let mut rules: Vec<String> = Vec::with_capacity(
-        DEFAULT_BLOCKED_DOMAINS.len() + BLOCKED_PATH_PATTERNS.len() + custom_rules.len() + 16,
+        DEFAULT_BLOCKED_DOMAINS.len()
+            + BLOCKED_PATH_PATTERNS.len()
+            + custom_rules.len()
+            + subscription_rules.len()
+            + 16,
     );
     // Third-party ad/tracker domains in standard Adblock Plus / EasyList syntax
     for domain in DEFAULT_BLOCKED_DOMAINS {
@@ -234,6 +238,10 @@ fn build_brave_engine(custom_rules: &[String]) -> Arc<BraveAdblockEngine> {
         }
     }
 
+    for sub in subscription_rules {
+        rules.push(sub.clone());
+    }
+
     Arc::new(BraveAdblockEngine::new_with_list_text(rules.join("\n")))
 }
 
@@ -244,6 +252,7 @@ pub struct AdBlocker {
     blocked_domains: HashSet<String>,
     allowlist: HashSet<String>,
     custom_rules: Vec<String>,
+    subscription_rules: Vec<String>,
 }
 
 impl std::fmt::Debug for AdBlocker {
@@ -268,13 +277,14 @@ impl AdBlocker {
             .iter()
             .map(|d| d.to_string())
             .collect();
-        let engine = build_brave_engine(&[]);
+        let engine = build_brave_engine(&[], &[]);
         Self {
             enabled,
             engine,
             blocked_domains,
             allowlist: HashSet::new(),
             custom_rules: Vec::new(),
+            subscription_rules: Vec::new(),
         }
     }
 
@@ -314,7 +324,7 @@ impl AdBlocker {
                 self.custom_rules.push(clean);
             }
         }
-        self.engine = build_brave_engine(&self.custom_rules);
+        self.engine = build_brave_engine(&self.custom_rules, &self.subscription_rules);
     }
 
     pub fn add_custom_domain(&mut self, domain: &str) {
@@ -322,12 +332,45 @@ impl AdBlocker {
         if !clean.is_empty() {
             self.blocked_domains.insert(clean.clone());
             self.custom_rules.push(clean);
-            self.engine = build_brave_engine(&self.custom_rules);
+            self.engine = build_brave_engine(&self.custom_rules, &self.subscription_rules);
         }
     }
 
+    /// Load downloaded EasyList / EasyPrivacy / uBlock filter list texts into Brave's `adblock-rust` Engine.
+    /// Caps total network filter lines at 60,000 to keep startup fast and memory low.
+    pub fn set_subscription_lists(&mut self, raw_lists: &[String]) -> usize {
+        const MAX_SUB_RULES: usize = 60_000;
+        self.subscription_rules.clear();
+        for text in raw_lists {
+            for line in text.lines() {
+                if self.subscription_rules.len() >= MAX_SUB_RULES {
+                    break;
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty()
+                    || trimmed.starts_with('!')
+                    || trimmed.starts_with('[')
+                    || trimmed.contains("##")
+                    || trimmed.contains("#@#")
+                {
+                    continue;
+                }
+                self.subscription_rules.push(trimmed.to_string());
+            }
+        }
+        self.engine = build_brave_engine(&self.custom_rules, &self.subscription_rules);
+        self.subscription_rules.len()
+    }
+
+    pub fn subscription_rule_count(&self) -> usize {
+        self.subscription_rules.len()
+    }
+
     pub fn rule_count(&self) -> usize {
-        self.blocked_domains.len() + BLOCKED_PATH_PATTERNS.len() + self.custom_rules.len()
+        self.blocked_domains.len()
+            + BLOCKED_PATH_PATTERNS.len()
+            + self.custom_rules.len()
+            + self.subscription_rules.len()
     }
 
     /// Context-aware network request check powered by Brave's `adblock-rust` Engine.
@@ -396,5 +439,13 @@ mod tests {
         assert!(!blocker.should_block("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"));
         assert!(!blocker.should_block("https://www.instagram.com/"));
         assert!(!blocker.should_block("https://github.com/FaridBairamli/samarium-browser"));
+
+        // EasyList subscription import
+        let mut sub_blocker = AdBlocker::new(true);
+        let loaded = sub_blocker.set_subscription_lists(&[
+            "! Title: Test List\n[Adblock Plus 2.0]\n||promo-tracker.example^\n##.ad-box\n".to_string(),
+        ]);
+        assert_eq!(loaded, 1);
+        assert!(sub_blocker.should_block("https://promo-tracker.example/beacon.js"));
     }
 }

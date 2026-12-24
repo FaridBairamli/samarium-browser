@@ -359,6 +359,25 @@ pub struct BrowserSettings {
     pub mcp_auth_token: String,
     #[serde(default)]
     pub block_private_network: bool,
+    #[serde(default)]
+    pub anti_fingerprinting_enabled: bool,
+    #[serde(default)]
+    pub fingerprint_seed: u32,
+    #[serde(default)]
+    pub profile_proxy: String,
+    #[serde(default)]
+    pub profile_timezone: String,
+    #[serde(default)]
+    pub cdp_remote_debugging_port: u16,
+    #[serde(default = "default_adblock_subscriptions")]
+    pub adblock_subscription_urls: Vec<String>,
+}
+
+fn default_adblock_subscriptions() -> Vec<String> {
+    vec![
+        "https://easylist.to/easylist/easylist.txt".to_string(),
+        "https://easylist.to/easylist/easyprivacy.txt".to_string(),
+    ]
 }
 
 fn default_ai_provider() -> AiProvider {
@@ -457,6 +476,12 @@ impl Default for BrowserSettings {
             auto_check_updates: true,
             mcp_auth_token: String::new(),
             block_private_network: false,
+            anti_fingerprinting_enabled: false,
+            fingerprint_seed: 0,
+            profile_proxy: String::new(),
+            profile_timezone: String::new(),
+            cdp_remote_debugging_port: 0,
+            adblock_subscription_urls: default_adblock_subscriptions(),
         }
     }
 }

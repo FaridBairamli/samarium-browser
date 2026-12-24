@@ -45,7 +45,7 @@ use theme::{
     install_windows_fonts, paint_clock_icon, paint_search_icon, pill_chip, site_badge, truncate,
     window_control_btn, Palette, WinControlKind,
 };
-use webview_host::{should_auto_webview, WebViewHost, WebViewIpcEvent};
+use webview_host::{should_auto_webview, PersonaConfig, WebViewHost, WebViewIpcEvent};
 use win32_utils::{
     clip_child_webviews_left, get_process_memory_mb, hwnd_from_frame, is_win_key_down,
     reclaim_keyboard_focus, snap_window, start_window_drag, trim_windows_working_set,
@@ -169,6 +169,10 @@ enum WorkerEvent {
         image: ColorImage,
     },
     UpdateAvailable(UpdateInfo),
+    FilterListsLoaded {
+        lists: Vec<String>,
+        fetched_count: usize,
+    },
     Toast(String),
 }
 
@@ -505,18 +509,26 @@ impl SamariumApp {
         let mut adblocker = AdBlocker::new(settings.adblock_enabled);
         adblocker.set_allowlist(&settings.adblock_allowlist);
         adblocker.set_custom_rules(&settings.adblock_custom_rules);
+        let cached_lists = load_cached_filter_lists();
+        if !cached_lists.is_empty() {
+            adblocker.set_subscription_lists(&cached_lists);
+        }
+        let cli_cdp_port = parse_cli_cdp_port();
+        let persona = persona_from_settings(&settings, cli_cdp_port);
         let webview_host = WebViewHost::new(
             settings.adblock_enabled,
             settings.auto_reject_cookies,
             settings.adblock_allowlist.clone(),
             settings.adblock_custom_rules.clone(),
+            persona,
             Some(ipc_tx),
         );
 
-        let http = HttpClient::with_security(
+        let http = HttpClient::with_full_config(
             doh_from_pref(settings.doh_provider),
             settings.block_third_party_cookies,
             settings.block_private_network,
+            Some(settings.profile_proxy.as_str()),
         );
 
         let (tx, rx) = mpsc::channel();
@@ -706,10 +718,43 @@ impl SamariumApp {
             new_settings.active_profile = profile.to_string();
             self.storage = Some(new_store);
             self.settings = new_settings;
+            let persona = persona_from_settings(&self.settings, parse_cli_cdp_port());
+            self.webview_host.switch_persona(persona);
             self.persist_settings(ctx);
             self.restore_session_or_newtab(ctx);
-            self.show_toast(format!("Switched to profile: {profile}"));
+            self.show_toast(format!("Switched to isolated profile: {profile}"));
         }
+    }
+
+    fn refresh_adblock_subscriptions(&self, ctx: &egui::Context) {
+        let urls = self.settings.adblock_subscription_urls.clone();
+        let http = self.http.clone();
+        let tx = self.tx.clone();
+        let egui_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let cache_dir = filter_lists_dir();
+            if let Some(dir) = &cache_dir {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let mut lists = Vec::new();
+            let mut fetched = 0usize;
+            for (idx, url) in urls.iter().enumerate() {
+                if let Ok(doc) = http.fetch_text(url) {
+                    if doc.status < 400 && !doc.body.is_empty() {
+                        if let Some(dir) = &cache_dir {
+                            let _ = std::fs::write(dir.join(format!("list_{idx}.txt")), &doc.body);
+                        }
+                        lists.push(doc.body);
+                        fetched += 1;
+                    }
+                }
+            }
+            let _ = tx.send(WorkerEvent::FilterListsLoaded {
+                lists,
+                fetched_count: fetched,
+            });
+            egui_ctx.request_repaint();
+        });
     }
 
     fn show_toast(&mut self, msg: impl Into<String>) {
@@ -1442,10 +1487,11 @@ if ($h -ne [IntPtr]::Zero) {{
         tab.blocked_count = 0;
 
         let http = if tab.is_private {
-            HttpClient::with_security(
+            HttpClient::with_full_config(
                 doh_from_pref(self.settings.doh_provider),
                 self.settings.block_third_party_cookies,
                 self.settings.block_private_network,
+                Some(self.settings.profile_proxy.as_str()),
             )
         } else {
             self.http.clone()
@@ -1785,6 +1831,15 @@ if ($h -ne [IntPtr]::Zero) {{
                 }
                 WorkerEvent::UpdateAvailable(info) => {
                     self.available_update = Some(info);
+                }
+                WorkerEvent::FilterListsLoaded {
+                    lists,
+                    fetched_count,
+                } => {
+                    let count = self.adblocker.set_subscription_lists(&lists);
+                    self.show_toast(format!(
+                        "Refreshed {fetched_count} filter list(s) ({count} network rules loaded)"
+                    ));
                 }
                 WorkerEvent::Toast(msg) => self.show_toast(msg),
             }
@@ -2243,10 +2298,11 @@ if ($h -ne [IntPtr]::Zero) {{
             &self.settings.adblock_allowlist,
             &self.settings.adblock_custom_rules,
         );
-        self.http = HttpClient::with_security(
+        self.http = HttpClient::with_full_config(
             doh_from_pref(self.settings.doh_provider),
             self.settings.block_third_party_cookies,
             self.settings.block_private_network,
+            Some(self.settings.profile_proxy.as_str()),
         );
         if let Ok(mut tok) = self.mcp_auth_token.lock() {
             let trimmed = self.settings.mcp_auth_token.trim();
@@ -6509,6 +6565,8 @@ if ($h -ne [IntPtr]::Zero) {{
         let mut clear_downloads_now = false;
         let mut reset_defaults_now = false;
         let mut open_vault_now = false;
+        let mut refresh_filter_lists_now = false;
+        let mut apply_persona_now = false;
         let mut copied_toast: Option<String> = None;
 
         // Auto-select first matching tab when user types in settings search
@@ -6808,6 +6866,36 @@ if ($h -ne [IntPtr]::Zero) {{
                                 changed |= ui.checkbox(&mut self.settings.strip_tracking_params, "Strip tracking URL parameters (utm_*, fbclid, gclid, si, ref)").changed();
                                 ui.add_space(6.0);
                                 changed |= ui.checkbox(&mut self.settings.block_private_network, "Private Network / SSRF Shield (block custom Rust engine from reaching localhost/LAN/metadata IPs)").changed();
+                                ui.add_space(6.0);
+                                changed |= ui.checkbox(&mut self.settings.anti_fingerprinting_enabled, "Stealth Anti-Fingerprinting Shield (seeded canvas/audio/hardware protection + navigator.webdriver=false)").changed();
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Fingerprint Seed (0 = auto per profile):").size(12.0).color(p.text_muted));
+                                    let mut seed_str = self.settings.fingerprint_seed.to_string();
+                                    if ui.add(TextEdit::singleline(&mut seed_str).desired_width(110.0)).changed() {
+                                        if let Ok(parsed) = seed_str.trim().parse::<u32>() {
+                                            self.settings.fingerprint_seed = parsed;
+                                            changed = true;
+                                        }
+                                    }
+                                    if pill_chip(ui, "Apply Shield Now", p, false).clicked() {
+                                        apply_persona_now = true;
+                                    }
+                                });
+                                ui.add_space(10.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Filter List Subscriptions (EasyList + EasyPrivacy): {} extra rules loaded",
+                                            self.adblocker.subscription_rule_count()
+                                        ))
+                                        .size(12.0)
+                                        .color(p.text_muted),
+                                    );
+                                    if pill_chip(ui, "Refresh Filter Lists Now", p, false).clicked() {
+                                        refresh_filter_lists_now = true;
+                                    }
+                                });
                                 ui.add_space(10.0);
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new("Add Custom Block Domain:").size(12.0).color(p.text_muted));
@@ -7009,6 +7097,31 @@ if ($h -ne [IntPtr]::Zero) {{
                                     ui.add_space(4.0);
                                 }
                             });
+
+                            section_card(ui, "PLAYWRIGHT / PUPPETEER CDP BRIDGE (OPT-IN)", "Expose WebView2's native Chrome DevTools Protocol port for Playwright & Puppeteer (0 = off).", &mut |ui| {
+                                let eff_cdp = parse_cli_cdp_port().max(self.settings.cdp_remote_debugging_port);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("CDP Remote Debugging Port:").strong());
+                                    let mut cdp_str = self.settings.cdp_remote_debugging_port.to_string();
+                                    if ui.add(TextEdit::singleline(&mut cdp_str).desired_width(90.0).hint_text("9222")).changed() {
+                                        if let Ok(port_val) = cdp_str.trim().parse::<u16>() {
+                                            self.settings.cdp_remote_debugging_port = port_val;
+                                            changed = true;
+                                        }
+                                    }
+                                    if pill_chip(ui, "Apply CDP Port", p, false).clicked() {
+                                        apply_persona_now = true;
+                                    }
+                                    if eff_cdp > 0 {
+                                        let ws_ep = format!("http://127.0.0.1:{eff_cdp}");
+                                        if pill_chip(ui, &format!("Copy {ws_ep}"), p, false).clicked() {
+                                            ctx.copy_text(ws_ep);
+                                            copied_toast = Some("Copied CDP endpoint URL".into());
+                                        }
+                                    }
+                                });
+                                ui.label(RichText::new("Tip: Launch with `samarium.exe --cdp-port 9222` to enable CDP for a single session.").size(11.5).color(p.text_muted));
+                            });
                         }
 
                         SettingsTab::SyncProfiles => {
@@ -7016,7 +7129,8 @@ if ($h -ne [IntPtr]::Zero) {{
                             ui.label(RichText::new("Switch isolated browser profiles, sync encrypted data via Google Drive, and manage your password vault.").size(12.5).color(p.text_muted));
                             ui.add_space(16.0);
 
-                            section_card(ui, "BROWSER PROFILES", "Each profile keeps its own isolated SQLite history, bookmarks, notes, and vault.", &mut |ui| {
+                            section_card(ui, "BROWSER PROFILES & ISOLATED PERSONAS", "Each profile uses its own isolated SQLite database AND separate WebView2 cookie/localStorage directory.", &mut |ui| {
+                                let persona_preview = persona_from_settings(&self.settings, parse_cli_cdp_port());
                                 ui.horizontal_wrapped(|ui| {
                                     let current = self
                                         .storage
@@ -7033,6 +7147,37 @@ if ($h -ne [IntPtr]::Zero) {{
                                     if pill_chip(ui, "+ Create", p, false).clicked() && !self.new_profile_name.trim().is_empty() {
                                         let name = std::mem::take(&mut self.new_profile_name);
                                         switch_to_profile = Some(name);
+                                    }
+                                });
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Isolated WebView2 storage dir: {}  •  Effective Fingerprint Seed: {}",
+                                        persona_preview.sanitized_profile_dir(),
+                                        persona_preview.effective_seed()
+                                    ))
+                                    .size(11.5)
+                                    .color(p.text_muted),
+                                );
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Profile Proxy URL:").strong());
+                                    changed |= ui.add(
+                                        TextEdit::singleline(&mut self.settings.profile_proxy)
+                                            .desired_width(280.0)
+                                            .hint_text("http://127.0.0.1:8080 or socks5://127.0.0.1:1080"),
+                                    ).changed();
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Timezone Override:").strong());
+                                    changed |= ui.add(
+                                        TextEdit::singleline(&mut self.settings.profile_timezone)
+                                            .desired_width(200.0)
+                                            .hint_text("e.g. America/New_York or UTC"),
+                                    ).changed();
+                                    if pill_chip(ui, "Apply Persona & Reload WebView2", p, true).clicked() {
+                                        apply_persona_now = true;
                                     }
                                 });
                             });
@@ -7187,6 +7332,16 @@ if ($h -ne [IntPtr]::Zero) {{
                 let _ = store.clear_history();
             }
             self.show_toast("Cleared browsing history");
+        }
+        if refresh_filter_lists_now {
+            self.show_toast("Downloading EasyList & EasyPrivacy filter lists…");
+            self.refresh_adblock_subscriptions(ctx);
+        }
+        if apply_persona_now {
+            let persona = persona_from_settings(&self.settings, parse_cli_cdp_port());
+            self.webview_host.switch_persona(persona);
+            self.persist_settings(ctx);
+            self.show_toast("Applied Persona / Shield / CDP settings to WebView2");
         }
         if clear_downloads_now {
             if let Some(store) = &self.storage {
@@ -7481,6 +7636,66 @@ fn doh_from_pref(pref: DohPref) -> DohProvider {
         DohPref::Quad9 => DohProvider::Quad9,
         DohPref::Google => DohProvider::Google,
     }
+}
+
+fn parse_cli_cdp_port() -> u16 {
+    let args: Vec<String> = std::env::args().collect();
+    for (i, a) in args.iter().enumerate() {
+        if let Some(val) = a.strip_prefix("--cdp-port=") {
+            if let Ok(p) = val.parse::<u16>() {
+                return p;
+            }
+        }
+        if a == "--cdp-port" {
+            if let Some(next) = args.get(i + 1) {
+                if let Ok(p) = next.parse::<u16>() {
+                    return p;
+                }
+            }
+        }
+    }
+    0
+}
+
+fn persona_from_settings(settings: &BrowserSettings, cli_cdp_port: u16) -> PersonaConfig {
+    PersonaConfig {
+        profile_name: settings.active_profile.clone(),
+        proxy: settings.profile_proxy.clone(),
+        timezone: settings.profile_timezone.clone(),
+        anti_fingerprinting: settings.anti_fingerprinting_enabled,
+        fingerprint_seed: settings.fingerprint_seed,
+        cdp_port: if cli_cdp_port > 0 {
+            cli_cdp_port
+        } else {
+            settings.cdp_remote_debugging_port
+        },
+    }
+}
+
+fn filter_lists_dir() -> Option<PathBuf> {
+    directories::ProjectDirs::from("dev", "Samarium", "SamariumBrowser")
+        .map(|p| p.data_dir().join("filter_lists"))
+}
+
+fn load_cached_filter_lists() -> Vec<String> {
+    let Some(dir) = filter_lists_dir() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut lists = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().is_some_and(|e| e == "txt") {
+            if let Ok(content) = std::fs::read_to_string(&p) {
+                if !content.is_empty() {
+                    lists.push(content);
+                }
+            }
+        }
+    }
+    lists
 }
 
 // Keep PluginManifest imported cleanly for future plugin creation UI

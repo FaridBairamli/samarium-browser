@@ -25,12 +25,44 @@ fn to_egui_rect(r: Rect, origin: Pos2) -> EguiRect {
     )
 }
 
-/// Decode raw image bytes (PNG/JPEG/WebP/GIF/ICO/BMP) into an egui ColorImage on a worker thread.
+/// Decode raw image bytes (PNG/JPEG/WebP/GIF/ICO/BMP/SVG) into an egui ColorImage on a worker thread.
 pub fn decode_image_to_color_image(bytes: &[u8]) -> Option<ColorImage> {
-    let img = image::load_from_memory(bytes).ok()?;
-    let rgba = img.to_rgba8();
-    let size = [rgba.width() as usize, rgba.height() as usize];
-    Some(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+    if is_svg_bytes(bytes) {
+        if let Some(svg_img) = decode_svg_to_color_image(bytes) {
+            return Some(svg_img);
+        }
+    }
+    if let Ok(img) = image::load_from_memory(bytes) {
+        let rgba = img.to_rgba8();
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        return Some(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()));
+    }
+    decode_svg_to_color_image(bytes)
+}
+
+fn is_svg_bytes(bytes: &[u8]) -> bool {
+    let head = std::str::from_utf8(&bytes[..bytes.len().min(256)]).unwrap_or("");
+    let trimmed = head.trim_start();
+    trimmed.starts_with("<svg") || (trimmed.starts_with("<?xml") && trimmed.contains("<svg"))
+}
+
+/// Pure-Rust SVG rasterizer powered by `resvg`/`usvg` (clamped safely to 1024px max dimension).
+pub fn decode_svg_to_color_image(bytes: &[u8]) -> Option<ColorImage> {
+    let opts = resvg::usvg::Options::default();
+    let tree = resvg::usvg::Tree::from_data(bytes, &opts).ok()?;
+    let size = tree.size();
+    let raw_w = size.width().max(1.0);
+    let raw_h = size.height().max(1.0);
+    let scale = (1024.0 / raw_w.max(raw_h)).min(1.0);
+    let w = (raw_w * scale).round().max(1.0) as u32;
+    let h = (raw_h * scale).round().max(1.0) as u32;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h)?;
+    let transform = resvg::tiny_skia::Transform::from_scale(scale, scale);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    Some(ColorImage::from_rgba_premultiplied(
+        [w as usize, h as usize],
+        pixmap.data(),
+    ))
 }
 
 /// Paint a laid-out web page with interactive links, inputs, and buttons.
@@ -355,4 +387,16 @@ fn encode_param(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_svg_into_color_image() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="#22c55e"/></svg>"##;
+        let img = decode_image_to_color_image(svg).expect("SVG should rasterize via resvg");
+        assert_eq!(img.size, [32, 32]);
+    }
 }
