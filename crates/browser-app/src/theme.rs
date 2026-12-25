@@ -107,32 +107,75 @@ impl Palette {
             },
         }
     }
+
+    pub fn with_workspace_accent(mut self, rgb: [u8; 3]) -> Self {
+        self.accent = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+        self.accent_soft = Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 34);
+        self
+    }
 }
 
 pub fn install_windows_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
-    if let Ok(segoe) = std::fs::read("C:\\Windows\\Fonts\\segoeui.ttf") {
-        fonts
-            .font_data
-            .insert("segoe_ui".to_owned(), FontData::from_owned(segoe).into());
-        fonts
-            .families
-            .entry(FontFamily::Proportional)
-            .or_default()
-            .insert(0, "segoe_ui".to_owned());
+    // #99 Cross-platform lightweight system UI + monospace font loading
+    // (Never loads seguisym.ttf on Windows to keep glyph atlas RAM minimal)
+    #[cfg(target_os = "windows")]
+    let (ui_candidates, mono_candidates): (&[&str], &[&str]) = (
+        &["C:\\Windows\\Fonts\\segoeui.ttf"],
+        &["C:\\Windows\\Fonts\\consola.ttf"],
+    );
+    #[cfg(target_os = "macos")]
+    let (ui_candidates, mono_candidates): (&[&str], &[&str]) = (
+        &[
+            "/System/Library/Fonts/SFNS.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+            "/Library/Fonts/Arial.ttf",
+        ],
+        &[
+            "/System/Library/Fonts/Menlo.ttc",
+            "/System/Library/Fonts/Monaco.ttf",
+        ],
+    );
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let (ui_candidates, mono_candidates): (&[&str], &[&str]) = (
+        &[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        ],
+        &[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        ],
+    );
+
+    for path in ui_candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert("system_ui".to_owned(), FontData::from_owned(bytes).into());
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .insert(0, "system_ui".to_owned());
+            break;
+        }
     }
 
-    // Use lightweight Consolas (~350KB) instead of larger fonts to minimize glyph atlas RAM
-    if let Ok(mono) = std::fs::read("C:\\Windows\\Fonts\\consola.ttf") {
-        fonts
-            .font_data
-            .insert("win_mono".to_owned(), FontData::from_owned(mono).into());
-        fonts
-            .families
-            .entry(FontFamily::Monospace)
-            .or_default()
-            .insert(0, "win_mono".to_owned());
+    for path in mono_candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert("system_mono".to_owned(), FontData::from_owned(bytes).into());
+            fonts
+                .families
+                .entry(FontFamily::Monospace)
+                .or_default()
+                .insert(0, "system_mono".to_owned());
+            break;
+        }
     }
 
     ctx.set_fonts(fonts);

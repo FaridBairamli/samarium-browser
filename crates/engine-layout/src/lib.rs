@@ -23,6 +23,21 @@ impl Rect {
 
 #[derive(Debug, Clone)]
 pub enum DisplayCommand {
+    ShadowRect {
+        rect: Rect,
+        offset_x: f32,
+        offset_y: f32,
+        blur: f32,
+        color: Color,
+        radius: f32,
+    },
+    GradientRect {
+        rect: Rect,
+        from: Color,
+        to: Color,
+        vertical: bool,
+        radius: f32,
+    },
     SolidRect {
         rect: Rect,
         color: Color,
@@ -207,8 +222,37 @@ impl<'a> LayoutContext<'a> {
             - style.padding.right)
             .max(20.0);
 
-        // Reserve command slots for background & border so they paint underneath children.
-        let bg_slot = if style.background.is_some() {
+        // Reserve command slots for shadow, gradient/background & border so they paint underneath children (#95).
+        let shadow_slot = if let Some(sh) = style.box_shadow {
+            let idx = self.commands.len();
+            self.commands.push(DisplayCommand::ShadowRect {
+                rect: Rect::default(),
+                offset_x: sh.offset_x,
+                offset_y: sh.offset_y,
+                blur: sh.blur,
+                color: sh.color,
+                radius: style.border_radius,
+            });
+            Some(idx)
+        } else {
+            None
+        };
+
+        let grad_slot = if let Some(gr) = style.background_gradient {
+            let idx = self.commands.len();
+            self.commands.push(DisplayCommand::GradientRect {
+                rect: Rect::default(),
+                from: gr.from,
+                to: gr.to,
+                vertical: gr.vertical,
+                radius: style.border_radius,
+            });
+            Some(idx)
+        } else {
+            None
+        };
+
+        let bg_slot = if grad_slot.is_none() && style.background.is_some() {
             let idx = self.commands.len();
             self.commands.push(DisplayCommand::SolidRect {
                 rect: Rect::default(),
@@ -339,6 +383,16 @@ impl<'a> LayoutContext<'a> {
             height: box_height,
         };
 
+        if let Some(idx) = shadow_slot {
+            if let DisplayCommand::ShadowRect { rect, .. } = &mut self.commands[idx] {
+                *rect = final_rect;
+            }
+        }
+        if let Some(idx) = grad_slot {
+            if let DisplayCommand::GradientRect { rect, .. } = &mut self.commands[idx] {
+                *rect = final_rect;
+            }
+        }
         if let Some(idx) = bg_slot {
             if let DisplayCommand::SolidRect { rect, .. } = &mut self.commands[idx] {
                 *rect = final_rect;
@@ -569,6 +623,38 @@ impl<'a> LayoutContext<'a> {
             NodeKind::Element(el) => {
                 if el.tag == "br" {
                     out.push(make_break(style));
+                    return;
+                }
+                if el.tag == "svg" {
+                    // #96 Inline `<svg>` Element Rendering via unified `data:image/svg+xml;utf8,...` pipeline
+                    let w = el
+                        .attr("width")
+                        .and_then(|v| v.trim_end_matches("px").parse::<f32>().ok())
+                        .unwrap_or(64.0)
+                        .clamp(16.0, 512.0);
+                    let h = el
+                        .attr("height")
+                        .and_then(|v| v.trim_end_matches("px").parse::<f32>().ok())
+                        .unwrap_or(64.0)
+                        .clamp(16.0, 512.0);
+                    let xml = self.doc.serialize_subtree_xml(node_id);
+                    let data_src = format!("data:image/svg+xml;utf8,{xml}");
+                    let href = self.doc.enclosing_link(node_id);
+                    out.push(InlineItem {
+                        text: String::new(),
+                        color: style.color,
+                        font_size: style.font_size,
+                        bold: false,
+                        italic: false,
+                        mono: false,
+                        underline: false,
+                        line_height: style.line_height,
+                        href,
+                        is_break: false,
+                        image: Some((data_src, "SVG".to_string(), w, h)),
+                        input: None,
+                        button: None,
+                    });
                     return;
                 }
                 if el.tag == "img" {

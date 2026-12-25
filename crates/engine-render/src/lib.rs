@@ -1,6 +1,7 @@
+use base64::Engine as _;
 use egui::{
     Color32, ColorImage, CornerRadius, CursorIcon, FontFamily, FontId, Key, Pos2,
-    Rect as EguiRect, Sense, Stroke, StrokeKind, TextEdit, TextureHandle, Ui, Vec2,
+    Rect as EguiRect, Sense, Stroke, StrokeKind, TextEdit, TextureHandle, TextureOptions, Ui, Vec2,
 };
 use engine_css::Color;
 use engine_layout::{DisplayCommand, LayoutOutput, Rect};
@@ -10,6 +11,8 @@ use std::collections::HashMap;
 pub struct RenderInteraction {
     pub clicked_link: Option<String>,
     pub middle_clicked_link: Option<String>,
+    pub ctrl_clicked_link: Option<String>,
+    pub split_clicked_link: Option<String>,
     pub hovered_link: Option<String>,
     pub form_submit: Option<String>,
 }
@@ -23,6 +26,42 @@ fn to_egui_rect(r: Rect, origin: Pos2) -> EguiRect {
         Pos2::new(origin.x + r.x, origin.y + r.y),
         Vec2::new(r.width, r.height),
     )
+}
+
+/// #96 Decode inline `data:image/...;base64,...` and `data:image/svg+xml;utf8,...` URIs.
+pub fn decode_data_uri_image(src: &str) -> Option<ColorImage> {
+    let rest = src.strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(',')?;
+    if meta.to_ascii_lowercase().contains(";base64") {
+        let cleaned: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(cleaned.as_bytes())
+            .ok()?;
+        decode_image_to_color_image(&bytes)
+    } else if meta.to_ascii_lowercase().contains("svg") {
+        decode_svg_to_color_image(payload.as_bytes())
+    } else {
+        None
+    }
+}
+
+/// #97 Optional `cosmic-text` font shaping helper (enabled with `--features cosmic-text`).
+#[cfg(feature = "cosmic-text")]
+pub fn shape_text_width_cosmic(text: &str, font_size: f32) -> f32 {
+    let mut font_system = cosmic_text::FontSystem::new();
+    let metrics = cosmic_text::Metrics::new(font_size, font_size * 1.4);
+    let mut buffer = cosmic_text::Buffer::new(&mut font_system, metrics);
+    buffer.set_text(&mut font_system, text, cosmic_text::Attrs::new(), cosmic_text::Shaping::Advanced);
+    buffer.shape_until_scroll(&mut font_system, false);
+    buffer
+        .layout_runs()
+        .map(|r| r.line_w)
+        .fold(0.0_f32, f32::max)
+}
+
+#[cfg(not(feature = "cosmic-text"))]
+pub fn shape_text_width_cosmic(text: &str, font_size: f32) -> f32 {
+    text.chars().count() as f32 * font_size * 0.54
 }
 
 /// Decode raw image bytes (PNG/JPEG/WebP/GIF/ICO/BMP/SVG) into an egui ColorImage on a worker thread.
@@ -116,6 +155,59 @@ pub fn paint_page(
 
     for cmd in &layout.commands {
         match cmd {
+            DisplayCommand::ShadowRect {
+                rect,
+                offset_x,
+                offset_y,
+                blur,
+                color,
+                radius,
+            } => {
+                let base = to_egui_rect(*rect, origin);
+                if !base.expand(*blur + 24.0).intersects(clip) {
+                    continue;
+                }
+                let layers = 3usize;
+                for l in 0..layers {
+                    let spread = (*blur * 0.35) * ((l + 1) as f32 / layers as f32);
+                    let sr = base
+                        .translate(Vec2::new(*offset_x, *offset_y))
+                        .expand(spread);
+                    let alpha = ((color.a as f32) * (0.35 / (l + 1) as f32)).clamp(8.0, 90.0) as u8;
+                    painter.rect_filled(
+                        sr,
+                        CornerRadius::same((*radius + spread).clamp(0.0, 255.0) as u8),
+                        Color32::from_rgba_unmultiplied(color.r, color.g, color.b, alpha),
+                    );
+                }
+            }
+            DisplayCommand::GradientRect {
+                rect,
+                from,
+                to,
+                vertical,
+                radius: _,
+            } => {
+                let r = to_egui_rect(*rect, origin);
+                if !r.intersects(clip) {
+                    continue;
+                }
+                let c0 = to_color32(*from);
+                let c1 = to_color32(*to);
+                let mut mesh = egui::Mesh::default();
+                let (tl, tr, br, bl) = if *vertical {
+                    (c0, c0, c1, c1)
+                } else {
+                    (c0, c1, c1, c0)
+                };
+                mesh.colored_vertex(r.left_top(), tl);
+                mesh.colored_vertex(r.right_top(), tr);
+                mesh.colored_vertex(r.right_bottom(), br);
+                mesh.colored_vertex(r.left_bottom(), bl);
+                mesh.add_triangle(0, 1, 2);
+                mesh.add_triangle(0, 2, 3);
+                painter.add(egui::Shape::mesh(mesh));
+            }
             DisplayCommand::SolidRect { rect, color, radius } => {
                 let r = to_egui_rect(*rect, origin);
                 if !r.intersects(clip) {
@@ -222,6 +314,30 @@ pub fn paint_page(
                         EguiRect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                         Color32::WHITE,
                     );
+                } else if src.starts_with("data:image/") {
+                    // #96 Inline `data:` Image & `<svg>` rasterization via `resvg` / `image`
+                    let cache_id = ui.id().with(("inline_data_img", src));
+                    let tex_opt: Option<TextureHandle> = ui.ctx().data_mut(|d| {
+                        if let Some(h) = d.get_temp::<TextureHandle>(cache_id) {
+                            return Some(h);
+                        }
+                        let img = decode_data_uri_image(src)?;
+                        let h = ui.ctx().load_texture(
+                            format!("data-img-{cache_id:?}"),
+                            img,
+                            TextureOptions::LINEAR,
+                        );
+                        d.insert_temp(cache_id, h.clone());
+                        Some(h)
+                    });
+                    if let Some(tex) = tex_opt {
+                        painter.image(
+                            tex.id(),
+                            r,
+                            EguiRect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
                 } else {
                     painter.rect_filled(r, CornerRadius::same(6), Color32::from_rgb(241, 245, 249));
                     painter.rect_stroke(
@@ -318,7 +434,8 @@ pub fn paint_page(
         }
     }
 
-    let clicked_link = if response.clicked() {
+    let modifiers = ui.input(|i| i.modifiers);
+    let raw_clicked = if response.clicked() {
         response.interact_pointer_pos().and_then(|p| {
             layout
                 .hit_test_link(p.x - origin.x, p.y - origin.y)
@@ -326,6 +443,12 @@ pub fn paint_page(
         })
     } else {
         None
+    };
+
+    let (clicked_link, ctrl_clicked_link, split_clicked_link) = match raw_clicked {
+        Some(href) if modifiers.alt && modifiers.shift => (None, None, Some(href)),
+        Some(href) if modifiers.ctrl || modifiers.command => (None, Some(href), None),
+        other => (other, None, None),
     };
 
     let middle_clicked_link = if response.middle_clicked() {
@@ -341,6 +464,8 @@ pub fn paint_page(
     RenderInteraction {
         clicked_link,
         middle_clicked_link,
+        ctrl_clicked_link,
+        split_clicked_link,
         hovered_link,
         form_submit,
     }
@@ -398,5 +523,10 @@ mod tests {
         let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="#22c55e"/></svg>"##;
         let img = decode_image_to_color_image(svg).expect("SVG should rasterize via resvg");
         assert_eq!(img.size, [32, 32]);
+
+        let data_uri = "data:image/svg+xml;utf8,<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\"><circle cx=\"12\" cy=\"12\" r=\"10\" fill=\"#3b82f6\"/></svg>";
+        let inline_img = decode_data_uri_image(data_uri).expect("inline SVG data URI should decode");
+        assert_eq!(inline_img.size, [24, 24]);
+        assert!(shape_text_width_cosmic("Samarium", 16.0) > 40.0);
     }
 }

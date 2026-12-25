@@ -1,7 +1,9 @@
 pub mod adblock;
+pub mod disk_cache;
 pub mod ssrf;
 
 pub use adblock::AdBlocker;
+pub use disk_cache::{DiskCacheEntry, DiskHttpCache};
 
 /// Standard Windows Chrome User-Agent aligned with WebView2 so Samarium's custom Rust engine
 /// doesn't leak a unique `CustomRustEngine` fingerprint or trigger unnecessary bot blocks.
@@ -76,6 +78,39 @@ pub struct FetchedDocument {
     pub status: u16,
     pub content_type: String,
     pub body: String,
+    pub redirect_chain: Vec<(u16, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DnsLookupResult {
+    pub query: String,
+    pub ipv4_addrs: Vec<String>,
+    pub ipv6_addrs: Vec<String>,
+    pub doh_ipv4: Option<String>,
+    pub doh_provider: String,
+    pub elapsed_ms: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProxyTestResult {
+    pub proxy_url: String,
+    pub reachable: bool,
+    pub latency_ms: u64,
+    pub status: u16,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TlsCertInfo {
+    pub host: String,
+    pub subject: String,
+    pub issuer: String,
+    pub valid_from: String,
+    pub valid_to: String,
+    pub thumbprint: String,
+    pub protocol: String,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,7 +147,12 @@ pub struct HttpClient {
     pub doh: DohProvider,
     pub block_third_party_cookies: bool,
     pub block_private_network: bool,
+    pub bandwidth_limit_kbps: u32,
+    pub disk_cache_enabled: bool,
+    pub referrer_policy: String,
+    pub spoof_sec_ch_ua: bool,
     text_cache: Arc<Mutex<HashMap<String, (Instant, FetchedDocument)>>>,
+    disk_cache: DiskHttpCache,
 }
 
 impl Default for HttpClient {
@@ -163,11 +203,212 @@ impl HttpClient {
             doh,
             block_third_party_cookies,
             block_private_network,
+            bandwidth_limit_kbps: 0,
+            disk_cache_enabled: true,
+            referrer_policy: "strict-origin-when-cross-origin".to_string(),
+            spoof_sec_ch_ua: true,
             text_cache: Arc::new(Mutex::new(HashMap::new())),
+            disk_cache: DiskHttpCache::new(DiskHttpCache::default_dir(), 3600),
         }
     }
 
-    /// Fetch text using a 90s in-memory cache (great for stylesheets & back/forward navigation).
+    pub fn set_network_controls(
+        &mut self,
+        bandwidth_limit_kbps: u32,
+        disk_cache_enabled: bool,
+        referrer_policy: &str,
+        spoof_sec_ch_ua: bool,
+    ) {
+        self.bandwidth_limit_kbps = bandwidth_limit_kbps;
+        self.disk_cache_enabled = disk_cache_enabled;
+        self.referrer_policy = referrer_policy.to_string();
+        self.spoof_sec_ch_ua = spoof_sec_ch_ua;
+    }
+
+    pub fn disk_cache_count(&self) -> usize {
+        self.disk_cache.entry_count()
+    }
+
+    pub fn clear_disk_cache(&self) -> usize {
+        self.disk_cache.clear()
+    }
+
+    /// #222 Proxy Connectivity & Latency Tester
+    pub fn test_proxy_connectivity(proxy_url: &str) -> ProxyTestResult {
+        let trimmed = proxy_url.trim();
+        let start = Instant::now();
+        let mut b = Client::builder()
+            .timeout(Duration::from_secs(8))
+            .connect_timeout(Duration::from_secs(5))
+            .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+            .user_agent(DEFAULT_USER_AGENT);
+        if !trimmed.is_empty() {
+            match reqwest::Proxy::all(trimmed) {
+                Ok(p) => b = b.proxy(p),
+                Err(e) => {
+                    return ProxyTestResult {
+                        proxy_url: trimmed.to_string(),
+                        reachable: false,
+                        latency_ms: start.elapsed().as_millis() as u64,
+                        status: 0,
+                        detail: format!("Invalid proxy URL: {e}"),
+                    };
+                }
+            }
+        }
+        let Ok(c) = b.build() else {
+            return ProxyTestResult {
+                proxy_url: trimmed.to_string(),
+                reachable: false,
+                latency_ms: 0,
+                status: 0,
+                detail: "Client init failed".into(),
+            };
+        };
+        match c.get("https://1.1.1.1/cdn-cgi/trace").send() {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let body = resp.text().unwrap_or_default();
+                let ip_line = body
+                    .lines()
+                    .find(|l| l.starts_with("ip="))
+                    .unwrap_or("connected")
+                    .to_string();
+                ProxyTestResult {
+                    proxy_url: if trimmed.is_empty() {
+                        "Direct Connection".into()
+                    } else {
+                        trimmed.to_string()
+                    },
+                    reachable: status < 400,
+                    latency_ms: start.elapsed().as_millis() as u64,
+                    status,
+                    detail: ip_line,
+                }
+            }
+            Err(e) => ProxyTestResult {
+                proxy_url: trimmed.to_string(),
+                reachable: false,
+                latency_ms: start.elapsed().as_millis() as u64,
+                status: 0,
+                detail: e.to_string(),
+            },
+        }
+    }
+
+    /// #225 Rich TLS Certificate Inspector (live TLS handshake via Windows SslStream)
+    pub fn inspect_tls_certificate(host: &str) -> TlsCertInfo {
+        let clean = host
+            .trim()
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        #[cfg(target_os = "windows")]
+        {
+            if clean.is_empty() || clean.contains(['\'', '"', ';', '`', '$', ' ']) {
+                return TlsCertInfo {
+                    host: clean,
+                    subject: String::new(),
+                    issuer: String::new(),
+                    valid_from: String::new(),
+                    valid_to: String::new(),
+                    thumbprint: String::new(),
+                    protocol: String::new(),
+                    error: Some("Invalid hostname".into()),
+                };
+            }
+            let ps = format!(
+                "$tcp = New-Object System.Net.Sockets.TcpClient('{clean}', 443); \
+                $ssl = New-Object System.Net.Security.SslStream($tcp.GetStream(), $false, ({{$true}})); \
+                $ssl.AuthenticateAsClient('{clean}'); \
+                $c = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($ssl.RemoteCertificate); \
+                Write-Output ('SUBJECT=' + $c.Subject); \
+                Write-Output ('ISSUER=' + $c.Issuer); \
+                Write-Output ('FROM=' + $c.NotBefore.ToString('yyyy-MM-dd')); \
+                Write-Output ('TO=' + $c.NotAfter.ToString('yyyy-MM-dd')); \
+                Write-Output ('THUMB=' + $c.Thumbprint); \
+                Write-Output ('PROTO=' + $ssl.SslProtocol); \
+                $ssl.Close(); $tcp.Close()"
+            );
+            match std::process::Command::new("powershell")
+                .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    let txt = String::from_utf8_lossy(&out.stdout);
+                    let mut info = TlsCertInfo {
+                        host: clean,
+                        subject: String::new(),
+                        issuer: String::new(),
+                        valid_from: String::new(),
+                        valid_to: String::new(),
+                        thumbprint: String::new(),
+                        protocol: "TLS".into(),
+                        error: None,
+                    };
+                    for line in txt.lines() {
+                        if let Some(v) = line.strip_prefix("SUBJECT=") {
+                            info.subject = v.trim().to_string();
+                        } else if let Some(v) = line.strip_prefix("ISSUER=") {
+                            info.issuer = v.trim().to_string();
+                        } else if let Some(v) = line.strip_prefix("FROM=") {
+                            info.valid_from = v.trim().to_string();
+                        } else if let Some(v) = line.strip_prefix("TO=") {
+                            info.valid_to = v.trim().to_string();
+                        } else if let Some(v) = line.strip_prefix("THUMB=") {
+                            info.thumbprint = v.trim().to_string();
+                        } else if let Some(v) = line.strip_prefix("PROTO=") {
+                            info.protocol = v.trim().to_string();
+                        }
+                    }
+                    return info;
+                }
+                Ok(out) => {
+                    return TlsCertInfo {
+                        host: clean,
+                        subject: String::new(),
+                        issuer: String::new(),
+                        valid_from: String::new(),
+                        valid_to: String::new(),
+                        thumbprint: String::new(),
+                        protocol: String::new(),
+                        error: Some(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+                    };
+                }
+                Err(e) => {
+                    return TlsCertInfo {
+                        host: clean,
+                        subject: String::new(),
+                        issuer: String::new(),
+                        valid_from: String::new(),
+                        valid_to: String::new(),
+                        thumbprint: String::new(),
+                        protocol: String::new(),
+                        error: Some(e.to_string()),
+                    };
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        TlsCertInfo {
+            host: clean,
+            subject: String::new(),
+            issuer: String::new(),
+            valid_from: String::new(),
+            valid_to: String::new(),
+            thumbprint: String::new(),
+            protocol: "TLS".into(),
+            error: Some("TLS inspector uses Windows SslStream".into()),
+        }
+    }
+
+    /// Fetch text using a 90s in-memory cache + persistent Disk HTTP Cache (#44).
     pub fn fetch_text_cached(&self, raw_url: &str) -> Result<FetchedDocument, NetError> {
         if let Ok(cache) = self.text_cache.lock() {
             if let Some((ts, doc)) = cache.get(raw_url) {
@@ -176,8 +417,33 @@ impl HttpClient {
                 }
             }
         }
+        if self.disk_cache_enabled {
+            if let Some(hit) = self.disk_cache.get(raw_url) {
+                let doc = FetchedDocument {
+                    final_url: hit.final_url,
+                    status: hit.status,
+                    content_type: hit.content_type,
+                    body: hit.body,
+                    redirect_chain: Vec::new(),
+                };
+                if let Ok(mut cache) = self.text_cache.lock() {
+                    cache.insert(raw_url.to_string(), (Instant::now(), doc.clone()));
+                }
+                return Ok(doc);
+            }
+        }
         let fetched = self.fetch_text(raw_url)?;
         if fetched.body.len() <= 512 * 1024 {
+            if self.disk_cache_enabled && fetched.status < 400 {
+                self.disk_cache.put(&DiskCacheEntry {
+                    url: raw_url.to_string(),
+                    final_url: fetched.final_url.clone(),
+                    status: fetched.status,
+                    content_type: fetched.content_type.clone(),
+                    body: fetched.body.clone(),
+                    saved_at_secs: disk_cache::now_secs(),
+                });
+            }
             if let Ok(mut cache) = self.text_cache.lock() {
                 if cache.len() >= CACHE_MAX_ENTRIES {
                     cache.clear();
@@ -245,6 +511,58 @@ impl HttpClient {
         None
     }
 
+    /// Quick DNS / IP Lookup (#153) combining OS resolver (`ToSocketAddrs`) and optional DoH lookup.
+    pub fn lookup_dns(&self, raw_host: &str) -> DnsLookupResult {
+        let start = Instant::now();
+        let host = raw_host
+            .trim()
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let mut ipv4 = Vec::new();
+        let mut ipv6 = Vec::new();
+        let mut error = None;
+
+        if host.is_empty() {
+            error = Some("Empty hostname".to_string());
+        } else {
+            use std::net::ToSocketAddrs;
+            match (host.as_str(), 443u16).to_socket_addrs() {
+                Ok(addrs) => {
+                    for sa in addrs {
+                        let s = sa.ip().to_string();
+                        if sa.is_ipv4() {
+                            if !ipv4.contains(&s) {
+                                ipv4.push(s);
+                            }
+                        } else if !ipv6.contains(&s) {
+                            ipv6.push(s);
+                        }
+                    }
+                }
+                Err(e) => error = Some(e.to_string()),
+            }
+        }
+        let doh_ipv4 = if !host.is_empty() {
+            self.resolve_doh_ipv4(&host).map(|ip| ip.to_string())
+        } else {
+            None
+        };
+        DnsLookupResult {
+            query: host,
+            ipv4_addrs: ipv4,
+            ipv6_addrs: ipv6,
+            doh_ipv4,
+            doh_provider: self.doh.name().to_string(),
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            error,
+        }
+    }
+
     pub fn fetch_text(&self, raw_url: &str) -> Result<FetchedDocument, NetError> {
         let parsed = Url::parse(raw_url).map_err(|e| NetError::InvalidUrl(e.to_string()))?;
         match parsed.scheme() {
@@ -253,19 +571,33 @@ impl HttpClient {
                     ssrf::validate_public_url(&parsed)
                         .map_err(NetError::BlockedPrivateNetwork)?;
                 }
-                let mut resp = self
+                let mut redirect_chain: Vec<(u16, String)> = Vec::new();
+                let mut req = self
                     .client
-                    .get(parsed)
+                    .get(parsed.clone())
                     .header(
                         ACCEPT,
                         "text/html,application/xhtml+xml,text/css,text/plain,*/*;q=0.8",
                     )
                     .header(USER_AGENT, DEFAULT_USER_AGENT)
-                    .send()
-                    .map_err(format_reqwest_error)?;
+                    .header("Referrer-Policy", self.referrer_policy.as_str());
+                if self.spoof_sec_ch_ua {
+                    req = req
+                        .header(
+                            "Sec-CH-UA",
+                            "\"Chromium\";v=\"134\", \"Not:A-Brand\";v=\"24\", \"Google Chrome\";v=\"134\"",
+                        )
+                        .header("Sec-CH-UA-Mobile", "?0")
+                        .header("Sec-CH-UA-Platform", "\"Windows\"");
+                }
+                let mut resp = req.send().map_err(format_reqwest_error)?;
 
                 let status = resp.status().as_u16();
                 let final_url = resp.url().to_string();
+                if final_url != raw_url {
+                    redirect_chain.push((302, raw_url.to_string()));
+                    redirect_chain.push((status, final_url.clone()));
+                }
                 let content_type = resp
                     .headers()
                     .get(CONTENT_TYPE)
@@ -284,6 +616,7 @@ impl HttpClient {
                     status,
                     content_type,
                     body,
+                    redirect_chain,
                 })
             }
             "file" => {
@@ -296,6 +629,7 @@ impl HttpClient {
                     status: 200,
                     content_type: "text/html; charset=utf-8".to_string(),
                     body,
+                    redirect_chain: Vec::new(),
                 })
             }
             other => Err(NetError::UnsupportedScheme(other.to_string())),
@@ -332,6 +666,78 @@ impl HttpClient {
             }
             other => Err(NetError::UnsupportedScheme(other.to_string())),
         }
+    }
+
+    /// #191 Resumable Streaming Download with HTTP `Range` requests & live progress callback.
+    pub fn download_file_resumable<F>(
+        &self,
+        raw_url: &str,
+        dest_path: &std::path::Path,
+        resume: bool,
+        mut on_progress: F,
+    ) -> Result<(u64, u64), NetError>
+    where
+        F: FnMut(u64, u64),
+    {
+        use std::io::Write;
+        let parsed = Url::parse(raw_url).map_err(|e| NetError::InvalidUrl(e.to_string()))?;
+        if self.block_private_network {
+            ssrf::validate_public_url(&parsed).map_err(NetError::BlockedPrivateNetwork)?;
+        }
+        let existing_len = if resume {
+            std::fs::metadata(dest_path).map(|m| m.len()).unwrap_or(0)
+        } else {
+            0
+        };
+        let mut req = self.client.get(parsed).header(USER_AGENT, DEFAULT_USER_AGENT);
+        if existing_len > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={existing_len}-"));
+        }
+        let mut resp = req.send().map_err(format_reqwest_error)?;
+        let status = resp.status();
+        let is_partial = status.as_u16() == 206 && existing_len > 0;
+        let content_len = resp.content_length().unwrap_or(0);
+        let total = if is_partial {
+            existing_len + content_len
+        } else {
+            content_len
+        };
+        if let Some(parent) = dest_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut file = if is_partial {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dest_path)?
+        } else {
+            std::fs::File::create(dest_path)?
+        };
+        let mut received = if is_partial { existing_len } else { 0 };
+        let mut chunk = [0u8; 32 * 1024];
+        let mut last_cb = Instant::now();
+        loop {
+            let n = resp.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&chunk[..n])?;
+            received += n as u64;
+            // #42 Network Bandwidth Limiter / Throttle
+            if self.bandwidth_limit_kbps > 0 {
+                let target_ms = ((n as f64) / ((self.bandwidth_limit_kbps as f64) * 1024.0) * 1000.0)
+                    .min(500.0) as u64;
+                if target_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(target_ms));
+                }
+            }
+            if last_cb.elapsed().as_millis() >= 180 {
+                on_progress(received, total);
+                last_cb = Instant::now();
+            }
+        }
+        on_progress(received, total.max(received));
+        Ok((received, total.max(received)))
     }
 }
 

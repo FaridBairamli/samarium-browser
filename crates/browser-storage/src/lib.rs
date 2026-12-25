@@ -1,3 +1,4 @@
+pub mod import;
 pub mod sync;
 
 use directories::ProjectDirs;
@@ -75,10 +76,129 @@ pub struct VaultEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultHistoryEntry {
+    pub id: i64,
+    pub site: String,
+    pub username: String,
+    pub old_password: String,
+    pub changed_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SiteBoost {
+    pub id: String,
+    pub name: String,
+    pub domain: String,
+    pub custom_css: String,
+    pub font_family: String,
+    pub enabled: bool,
+}
+
+impl SiteBoost {
+    pub fn community_catalog() -> Vec<Self> {
+        vec![
+            Self {
+                id: "boost_gh_zen".into(),
+                name: "GitHub Zen Minimal".into(),
+                domain: "github.com".into(),
+                custom_css: "aside, .feed-right-sidebar { display: none !important; } main { max-width: 1120px !important; margin: 0 auto !important; }".into(),
+                font_family: "Segoe UI".into(),
+                enabled: false,
+            },
+            Self {
+                id: "boost_yt_focus".into(),
+                name: "YouTube Focus Clean".into(),
+                domain: "youtube.com".into(),
+                custom_css: "#comments, #related, ytd-reel-shelf-renderer { display: none !important; }".into(),
+                font_family: "Segoe UI".into(),
+                enabled: false,
+            },
+            Self {
+                id: "boost_wiki_serif".into(),
+                name: "Wikipedia Editorial Serif".into(),
+                domain: "wikipedia.org".into(),
+                custom_css: "body, #mw-content-text { font-family: Georgia, serif !important; line-height: 1.75 !important; max-width: 780px !important; margin: 0 auto !important; }".into(),
+                font_family: "Georgia".into(),
+                enabled: false,
+            },
+            Self {
+                id: "boost_hn_dark".into(),
+                name: "Hacker News Stealth Carbon".into(),
+                domain: "news.ycombinator.com".into(),
+                custom_css: "body, table, td { background: #0c0c0f !important; color: #e4e4e7 !important; } a { color: #93c5fd !important; }".into(),
+                font_family: "Consolas".into(),
+                enabled: false,
+            },
+            Self {
+                id: "boost_reddit_compact".into(),
+                name: "Reddit Distraction-Free".into(),
+                domain: "reddit.com".into(),
+                custom_css: "[data-testid=\"frontpage-sidebar\"], shreddit-ad-post, .right-sidebar { display: none !important; }".into(),
+                font_family: "Segoe UI".into(),
+                enabled: false,
+            },
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AiPromptTemplate {
+    pub name: String,
+    pub prompt: String,
+}
+
+impl AiPromptTemplate {
+    pub fn default_list() -> Vec<Self> {
+        vec![
+            Self {
+                name: "Bullet Summary".into(),
+                prompt: "Summarize this page in 4 concise bullet points.".into(),
+            },
+            Self {
+                name: "Extract Data Table".into(),
+                prompt: "Extract all structured facts, numbers, and pricing from this page into a Markdown table.".into(),
+            },
+            Self {
+                name: "Critique & Verify".into(),
+                prompt: "Identify key claims on this page, potential biases, and what should be fact-checked.".into(),
+            },
+            Self {
+                name: "Code Review".into(),
+                prompt: "Review any code or technical architecture shown on this page for bugs and improvements.".into(),
+            },
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MediaQueueItem {
+    pub title: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AutofillIdentity {
+    pub id: String,
+    pub label: String,
+    pub full_name: String,
+    pub email: String,
+    pub phone: String,
+    pub address: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Workspace {
     pub id: String,
     pub name: String,
     pub color_rgb: [u8; 3],
+    #[serde(default = "default_workspace_icon")]
+    pub icon: String,
+    #[serde(default)]
+    pub theme_override: Option<ThemePreset>,
+}
+
+fn default_workspace_icon() -> String {
+    "◆".to_string()
 }
 
 impl Workspace {
@@ -88,14 +208,24 @@ impl Workspace {
                 id: "personal".to_string(),
                 name: "Personal".to_string(),
                 color_rgb: [99, 102, 241],
+                icon: "◆".to_string(),
+                theme_override: None,
             },
             Self {
                 id: "work".to_string(),
                 name: "Work".to_string(),
                 color_rgb: [16, 185, 129],
+                icon: "⚡".to_string(),
+                theme_override: None,
             },
         ]
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceRouteRule {
+    pub domain: String,
+    pub workspace_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,6 +237,125 @@ pub struct SavedTab {
     pub workspace_id: String,
     #[serde(default)]
     pub group: Option<String>,
+    #[serde(default)]
+    pub container: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TabContainer {
+    pub id: String,
+    pub name: String,
+    pub color_rgb: [u8; 3],
+}
+
+impl TabContainer {
+    pub fn default_list() -> Vec<Self> {
+        vec![
+            Self {
+                id: "personal".into(),
+                name: "Personal".into(),
+                color_rgb: [99, 102, 241],
+            },
+            Self {
+                id: "work".into(),
+                name: "Work".into(),
+                color_rgb: [16, 185, 129],
+            },
+            Self {
+                id: "shopping".into(),
+                name: "Shopping".into(),
+                color_rgb: [249, 115, 22],
+            },
+            Self {
+                id: "banking".into(),
+                name: "Banking".into(),
+                color_rgb: [236, 72, 153],
+            },
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomSearchEngine {
+    pub name: String,
+    pub keyword: String,
+    pub url_template: String,
+}
+
+impl CustomSearchEngine {
+    pub fn default_list() -> Vec<Self> {
+        vec![
+            Self {
+                name: "YouTube".into(),
+                keyword: "yt".into(),
+                url_template: "https://www.youtube.com/results?search_query=%s".into(),
+            },
+            Self {
+                name: "GitHub".into(),
+                keyword: "gh".into(),
+                url_template: "https://github.com/search?q=%s".into(),
+            },
+            Self {
+                name: "Wikipedia".into(),
+                keyword: "w".into(),
+                url_template: "https://en.wikipedia.org/w/index.php?search=%s".into(),
+            },
+            Self {
+                name: "Reddit".into(),
+                keyword: "r".into(),
+                url_template: "https://www.reddit.com/search/?q=%s".into(),
+            },
+            Self {
+                name: "DuckDuckGo".into(),
+                keyword: "ddg".into(),
+                url_template: "https://duckduckgo.com/?q=%s".into(),
+            },
+            Self {
+                name: "crates.io".into(),
+                keyword: "crates".into(),
+                url_template: "https://crates.io/search?q=%s".into(),
+            },
+            Self {
+                name: "Google".into(),
+                keyword: "g".into(),
+                url_template: "https://www.google.com/search?q=%s".into(),
+            },
+            Self {
+                name: "Brave Search".into(),
+                keyword: "b".into(),
+                url_template: "https://search.brave.com/search?q=%s".into(),
+            },
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WindowPlacement {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub maximized: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AutoplayPolicy {
+    Allow,
+    BlockAudio,
+    BlockAll,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostOverrideRule {
+    pub domain: String,
+    pub target_ip: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NamedSessionSummary {
+    pub name: String,
+    pub tab_count: usize,
+    pub updated_at: i64,
 }
 
 fn default_workspace_id() -> String {
@@ -126,7 +375,42 @@ pub struct SavedSession {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TabPosition {
     Left,
+    Right,
     Top,
+    Bottom,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SidebarWebPanel {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub icon: String,
+}
+
+impl SidebarWebPanel {
+    pub fn default_list() -> Vec<Self> {
+        vec![
+            Self {
+                id: "panel_wiki".into(),
+                title: "Wikipedia".into(),
+                url: "https://en.m.wikipedia.org".into(),
+                icon: "W".into(),
+            },
+            Self {
+                id: "panel_keep".into(),
+                title: "Notes / Web".into(),
+                url: "https://keep.google.com".into(),
+                icon: "K".into(),
+            },
+            Self {
+                id: "panel_tg".into(),
+                title: "Telegram".into(),
+                url: "https://web.telegram.org".into(),
+                icon: "T".into(),
+            },
+        ]
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -358,6 +642,8 @@ pub struct BrowserSettings {
     #[serde(default)]
     pub mcp_auth_token: String,
     #[serde(default)]
+    pub mcp_no_screenshots: bool,
+    #[serde(default)]
     pub block_private_network: bool,
     #[serde(default)]
     pub anti_fingerprinting_enabled: bool,
@@ -371,6 +657,132 @@ pub struct BrowserSettings {
     pub cdp_remote_debugging_port: u16,
     #[serde(default = "default_adblock_subscriptions")]
     pub adblock_subscription_urls: Vec<String>,
+    #[serde(default = "default_true")]
+    pub auto_tab_grouping: bool,
+    #[serde(default)]
+    pub auto_pin_domains: Vec<String>,
+    #[serde(default)]
+    pub hibernation_exclude_domains: Vec<String>,
+    #[serde(default)]
+    pub workspace_routing_rules: Vec<WorkspaceRouteRule>,
+    #[serde(default = "SidebarWebPanel::default_list")]
+    pub sidebar_web_panels: Vec<SidebarWebPanel>,
+    #[serde(default = "TabContainer::default_list")]
+    pub containers: Vec<TabContainer>,
+    #[serde(default = "CustomSearchEngine::default_list")]
+    pub custom_search_engines: Vec<CustomSearchEngine>,
+    #[serde(default = "default_true")]
+    pub mouse_gestures_enabled: bool,
+    #[serde(default = "default_true")]
+    pub rocker_gestures_enabled: bool,
+    #[serde(default = "default_true")]
+    pub smart_clipboard_banner: bool,
+    #[serde(default = "default_true")]
+    pub custom_context_menu: bool,
+    #[serde(default)]
+    pub window_placement: Option<WindowPlacement>,
+    #[serde(default)]
+    pub sync_windows_theme: bool,
+    #[serde(default = "default_opacity")]
+    pub window_opacity_percent: u8,
+    #[serde(default)]
+    pub tray_keep_alive: bool,
+    #[serde(default)]
+    pub auto_categorize_downloads: bool,
+    #[serde(default = "default_true")]
+    pub preserve_motw: bool,
+    #[serde(default = "default_true")]
+    pub download_sound_enabled: bool,
+    #[serde(default)]
+    pub history_retention_days: u32,
+    #[serde(default)]
+    pub ram_limit_mb: u32,
+    #[serde(default)]
+    pub cpu_limit_percent: u8,
+    #[serde(default)]
+    pub bandwidth_limit_kbps: u32,
+    #[serde(default = "default_true")]
+    pub disk_cache_enabled: bool,
+    #[serde(default)]
+    pub tor_proxy_enabled: bool,
+    #[serde(default)]
+    pub clear_site_data_on_close: bool,
+    #[serde(default)]
+    pub windows_hello_lock_enabled: bool,
+    #[serde(default = "default_referrer_policy")]
+    pub referrer_policy: String,
+    #[serde(default = "default_true")]
+    pub block_webrtc_leak: bool,
+    #[serde(default)]
+    pub fp_randomized_mode: bool,
+    #[serde(default = "default_true")]
+    pub spoof_sec_ch_ua: bool,
+    #[serde(default = "default_true")]
+    pub block_battery_api: bool,
+    #[serde(default)]
+    pub clipboard_permission_prompt: bool,
+    #[serde(default = "default_autoplay_policy")]
+    pub autoplay_policy: AutoplayPolicy,
+    #[serde(default)]
+    pub spoof_geo_enabled: bool,
+    #[serde(default)]
+    pub spoof_geo_lat: f64,
+    #[serde(default)]
+    pub spoof_geo_lon: f64,
+    #[serde(default = "default_true")]
+    pub panic_button_enabled: bool,
+    #[serde(default)]
+    pub burn_after_close_domains: Vec<String>,
+    #[serde(default)]
+    pub custom_hosts_rules: Vec<HostOverrideRule>,
+    #[serde(default)]
+    pub site_boosts: Vec<SiteBoost>,
+    #[serde(default)]
+    pub auto_dark_mode: bool,
+    #[serde(default = "default_true")]
+    pub toolbar_show_bookmarks: bool,
+    #[serde(default = "default_true")]
+    pub toolbar_show_downloads: bool,
+    #[serde(default = "default_true")]
+    pub toolbar_show_ai: bool,
+    #[serde(default = "default_true")]
+    pub toolbar_show_settings: bool,
+    #[serde(default = "default_true")]
+    pub newtab_show_clock: bool,
+    #[serde(default = "default_true")]
+    pub newtab_show_bookmarks: bool,
+    #[serde(default = "default_true")]
+    pub newtab_show_history: bool,
+    #[serde(default = "default_true")]
+    pub newtab_show_shield: bool,
+    #[serde(default)]
+    pub autofill_identities: Vec<AutofillIdentity>,
+    #[serde(default = "default_vault_lock_mins")]
+    pub vault_auto_lock_minutes: u32,
+    #[serde(default = "AiPromptTemplate::default_list")]
+    pub ai_prompt_templates: Vec<AiPromptTemplate>,
+    #[serde(default)]
+    pub rss_feeds: Vec<String>,
+    #[serde(default)]
+    pub media_queue: Vec<MediaQueueItem>,
+    #[serde(default)]
+    pub mcp_require_approval: bool,
+}
+
+fn default_vault_lock_mins() -> u32 {
+    15
+}
+
+fn default_referrer_policy() -> String {
+    "strict-origin-when-cross-origin".to_string()
+}
+
+fn default_autoplay_policy() -> AutoplayPolicy {
+    AutoplayPolicy::Allow
+}
+
+fn default_opacity() -> u8 {
+    100
 }
 
 fn default_adblock_subscriptions() -> Vec<String> {
@@ -475,6 +887,7 @@ impl Default for BrowserSettings {
             site_zooms: std::collections::HashMap::new(),
             auto_check_updates: true,
             mcp_auth_token: String::new(),
+            mcp_no_screenshots: false,
             block_private_network: false,
             anti_fingerprinting_enabled: false,
             fingerprint_seed: 0,
@@ -482,6 +895,64 @@ impl Default for BrowserSettings {
             profile_timezone: String::new(),
             cdp_remote_debugging_port: 0,
             adblock_subscription_urls: default_adblock_subscriptions(),
+            auto_tab_grouping: true,
+            auto_pin_domains: Vec::new(),
+            hibernation_exclude_domains: Vec::new(),
+            workspace_routing_rules: Vec::new(),
+            sidebar_web_panels: SidebarWebPanel::default_list(),
+            containers: TabContainer::default_list(),
+            custom_search_engines: CustomSearchEngine::default_list(),
+            mouse_gestures_enabled: true,
+            rocker_gestures_enabled: true,
+            smart_clipboard_banner: true,
+            custom_context_menu: true,
+            window_placement: None,
+            sync_windows_theme: false,
+            window_opacity_percent: 100,
+            tray_keep_alive: false,
+            auto_categorize_downloads: false,
+            preserve_motw: true,
+            download_sound_enabled: true,
+            history_retention_days: 0,
+            ram_limit_mb: 0,
+            cpu_limit_percent: 0,
+            bandwidth_limit_kbps: 0,
+            disk_cache_enabled: true,
+            tor_proxy_enabled: false,
+            clear_site_data_on_close: false,
+            windows_hello_lock_enabled: false,
+            referrer_policy: default_referrer_policy(),
+            block_webrtc_leak: true,
+            fp_randomized_mode: false,
+            spoof_sec_ch_ua: true,
+            block_battery_api: true,
+            clipboard_permission_prompt: false,
+            autoplay_policy: AutoplayPolicy::Allow,
+            spoof_geo_enabled: false,
+            spoof_geo_lat: 40.7128,
+            spoof_geo_lon: -74.0060,
+            panic_button_enabled: true,
+            burn_after_close_domains: Vec::new(),
+            custom_hosts_rules: Vec::new(),
+            site_boosts: Vec::new(),
+            auto_dark_mode: false,
+            toolbar_show_bookmarks: true,
+            toolbar_show_downloads: true,
+            toolbar_show_ai: true,
+            toolbar_show_settings: true,
+            newtab_show_clock: true,
+            newtab_show_bookmarks: true,
+            newtab_show_history: true,
+            newtab_show_shield: true,
+            autofill_identities: Vec::new(),
+            vault_auto_lock_minutes: 15,
+            ai_prompt_templates: AiPromptTemplate::default_list(),
+            rss_feeds: vec![
+                "https://blog.rust-lang.org/feed.xml".into(),
+                "https://hnrss.org/frontpage".into(),
+            ],
+            media_queue: Vec::new(),
+            mcp_require_approval: false,
         }
     }
 }
@@ -602,9 +1073,24 @@ impl Storage {
                 notes TEXT NOT NULL DEFAULT ''
             );
 
+            CREATE TABLE IF NOT EXISTS vault_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                site TEXT NOT NULL,
+                username TEXT NOT NULL,
+                old_password TEXT NOT NULL,
+                changed_at INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS kv_store (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS named_sessions (
+                name TEXT PRIMARY KEY,
+                session_json TEXT NOT NULL,
+                tab_count INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL
             );
             "#,
         )?;
@@ -659,6 +1145,57 @@ impl Storage {
     pub fn clear_history(&self) -> Result<(), StorageError> {
         self.conn.execute("DELETE FROM history", [])?;
         Ok(())
+    }
+
+    /// #184 Selective delete history by domain substring
+    pub fn delete_history_by_domain(&self, domain: &str) -> Result<usize, StorageError> {
+        let pat = format!("%{}%", domain.trim());
+        let n = self
+            .conn
+            .execute("DELETE FROM history WHERE url LIKE ?1", params![pat])?;
+        Ok(n)
+    }
+
+    /// #184 Selective delete history visited at or after `since_unix`
+    pub fn delete_history_since(&self, since_unix: i64) -> Result<usize, StorageError> {
+        let n = self
+            .conn
+            .execute("DELETE FROM history WHERE visited_at >= ?1", params![since_unix])?;
+        Ok(n)
+    }
+
+    /// #198 Auto-purge history older than `days` days (0 = disabled)
+    pub fn purge_history_older_than_days(&self, days: u32) -> Result<usize, StorageError> {
+        if days == 0 {
+            return Ok(0);
+        }
+        let cutoff = unix_now().saturating_sub((days as i64) * 86_400);
+        let n = self
+            .conn
+            .execute("DELETE FROM history WHERE visited_at < ?1", params![cutoff])?;
+        Ok(n)
+    }
+
+    /// #182 Daily history counts over the past `days` days (`day_bucket = visited_at / 86400`)
+    pub fn history_daily_counts(&self, days: usize) -> Result<Vec<(i64, usize)>, StorageError> {
+        let today = unix_now() / 86_400;
+        let start_day = today.saturating_sub(days.saturating_sub(1) as i64);
+        let start_ts = start_day * 86_400;
+        let mut stmt = self.conn.prepare(
+            "SELECT (visited_at / 86400) AS d, COUNT(*) FROM history WHERE visited_at >= ?1 GROUP BY d",
+        )?;
+        let mut map = std::collections::HashMap::<i64, usize>::new();
+        let rows = stmt.query_map(params![start_ts], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?.max(0) as usize))
+        })?;
+        for row in rows.flatten() {
+            map.insert(row.0, row.1);
+        }
+        let mut out = Vec::with_capacity(days);
+        for d in start_day..=today {
+            out.push((d, *map.get(&d).unwrap_or(&0)));
+        }
+        Ok(out)
     }
 
     // --- Bookmarks ---
@@ -846,6 +1383,47 @@ impl Storage {
         Ok(())
     }
 
+    /// #248 Update a vault password and record its previous value in `vault_history`.
+    pub fn update_vault_password(&self, id: i64, new_password: &str) -> Result<(), StorageError> {
+        let prev: Option<(String, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT site, username, password FROM vault WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok();
+        if let Some((site, user, old_pw)) = prev {
+            if old_pw != new_password {
+                self.conn.execute(
+                    "INSERT INTO vault_history (site, username, old_password, changed_at) VALUES (?1, ?2, ?3, ?4)",
+                    params![site, user, old_pw, unix_now()],
+                )?;
+            }
+            self.conn.execute(
+                "UPDATE vault SET password = ?1 WHERE id = ?2",
+                params![new_password, id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn list_vault_history(&self, limit: usize) -> Result<Vec<VaultHistoryEntry>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, site, username, old_password, changed_at FROM vault_history ORDER BY changed_at DESC, id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(VaultHistoryEntry {
+                id: r.get(0)?,
+                site: r.get(1)?,
+                username: r.get(2)?,
+                old_password: r.get(3)?,
+                changed_at: r.get(4)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
     /// Import standard Bitwarden CSV export (`folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,...`).
     pub fn import_bitwarden_csv(&self, csv_text: &str) -> Result<usize, StorageError> {
         let mut imported = 0usize;
@@ -952,6 +1530,58 @@ impl Storage {
         } else {
             Ok(BrowserSettings::default())
         }
+    }
+
+    // --- Named Window Sessions (#20) ---
+    pub fn save_named_session(&self, name: &str, session: &SavedSession) -> Result<(), StorageError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let json = serde_json::to_string(session)?;
+        self.conn.execute(
+            "INSERT INTO named_sessions (name, session_json, tab_count, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(name) DO UPDATE SET
+               session_json = excluded.session_json,
+               tab_count = excluded.tab_count,
+               updated_at = excluded.updated_at",
+            params![trimmed, json, session.tabs.len() as i64, unix_now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_named_session(&self, name: &str) -> Result<Option<SavedSession>, StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT session_json FROM named_sessions WHERE name = ?1")?;
+        let mut rows = stmt.query(params![name.trim()])?;
+        if let Some(row) = rows.next()? {
+            let val: String = row.get(0)?;
+            Ok(Some(serde_json::from_str(&val)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn list_named_sessions(&self) -> Result<Vec<NamedSessionSummary>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT name, tab_count, updated_at FROM named_sessions ORDER BY updated_at DESC, name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(NamedSessionSummary {
+                name: r.get(0)?,
+                tab_count: r.get::<_, i64>(1)?.max(0) as usize,
+                updated_at: r.get(2)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn delete_named_session(&self, name: &str) -> Result<(), StorageError> {
+        self.conn
+            .execute("DELETE FROM named_sessions WHERE name = ?1", params![name.trim()])?;
+        Ok(())
     }
 }
 
@@ -1098,5 +1728,71 @@ mod tests {
         assert_eq!(bundle.notes.len(), 1);
         assert_eq!(bundle.user_scripts.len(), 1);
         let _ = std::fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn persists_named_window_sessions() {
+        let store = Storage::open_in_memory().unwrap();
+        let session = SavedSession {
+            tabs: vec![
+                SavedTab {
+                    url: "https://rust-lang.org".into(),
+                    title: "Rust".into(),
+                    pinned: true,
+                    workspace_id: "work".into(),
+                    group: Some("Docs".into()),
+                    container: Some("work".into()),
+                },
+                SavedTab {
+                    url: "https://docs.rs".into(),
+                    title: "Docs.rs".into(),
+                    pinned: false,
+                    workspace_id: "work".into(),
+                    group: Some("Docs".into()),
+                    container: None,
+                },
+            ],
+            active_index: 0,
+            workspaces: Workspace::default_list(),
+            active_workspace_id: "work".into(),
+        };
+        store.save_named_session("Rust Sprint", &session).unwrap();
+        let list = store.list_named_sessions().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "Rust Sprint");
+        assert_eq!(list[0].tab_count, 2);
+
+        let loaded = store.load_named_session("Rust Sprint").unwrap().unwrap();
+        assert_eq!(loaded.tabs.len(), 2);
+        assert_eq!(loaded.tabs[0].container.as_deref(), Some("work"));
+
+        store.delete_named_session("Rust Sprint").unwrap();
+        assert!(store.list_named_sessions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn selective_history_delete_purge_and_heatmap_work() {
+        let store = Storage::open_in_memory().unwrap();
+        store.record_visit("https://github.com/a", "GitHub A").unwrap();
+        store.record_visit("https://rust-lang.org/", "Rust").unwrap();
+        let heatmap = store.history_daily_counts(14).unwrap();
+        assert_eq!(heatmap.len(), 14);
+        assert_eq!(heatmap.last().unwrap().1, 2);
+
+        let del = store.delete_history_by_domain("github.com").unwrap();
+        assert_eq!(del, 1);
+        assert_eq!(store.recent_history(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn tracks_vault_password_change_history() {
+        let store = Storage::open_in_memory().unwrap();
+        store.add_vault_entry("github.com", "farid", "old_pass_1", "").unwrap();
+        let entry = store.list_vault_entries().unwrap().remove(0);
+        store.update_vault_password(entry.id, "new_strong_pass_2!").unwrap();
+        let hist = store.list_vault_history(10).unwrap();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0].old_password, "old_pass_1");
+        assert_eq!(store.list_vault_entries().unwrap()[0].password, "new_strong_pass_2!");
     }
 }

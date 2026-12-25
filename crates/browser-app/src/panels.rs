@@ -94,7 +94,10 @@ pub struct RightPanelState {
     pub ai_prompt: String,
     pub ai_loading: bool,
     pub ai_all_tabs: bool,
+    pub ai_cited_mode: bool,
     pub ai_messages: Vec<AiMessage>,
+    pub new_skill_name: String,
+    pub new_skill_prompt: String,
     pub note_title: String,
     pub note_body: String,
     pub vault_site: String,
@@ -112,7 +115,10 @@ impl Default for RightPanelState {
             ai_prompt: String::new(),
             ai_loading: false,
             ai_all_tabs: false,
+            ai_cited_mode: false,
             ai_messages: Vec::new(),
+            new_skill_name: String::new(),
+            new_skill_prompt: String::new(),
             note_title: String::new(),
             note_body: String::new(),
             vault_site: String::new(),
@@ -125,7 +131,17 @@ impl Default for RightPanelState {
 }
 
 pub enum RightPanelAction {
-    AskAi { prompt: String, all_tabs: bool },
+    AskAi {
+        prompt: String,
+        all_tabs: bool,
+        cited_mode: bool,
+    },
+    SummarizeYoutubeTranscript,
+    JumpVideoTimestamp(u64),
+    AddPromptSkill {
+        name: String,
+        prompt: String,
+    },
     SwitchAiProvider(AiProvider),
     ClipActivePage,
     Toast(String),
@@ -213,7 +229,7 @@ pub fn render_devtools_panel(
                                 let (prefix, color) = match entry.level {
                                     ConsoleLevel::Log => ("›", p.text),
                                     ConsoleLevel::Warn => ("⚠", Color32::from_rgb(250, 204, 21)),
-                                    ConsoleLevel::Error => ("✕", Color32::from_rgb(248, 113, 113)),
+                                    ConsoleLevel::Error => ("×", Color32::from_rgb(248, 113, 113)),
                                     ConsoleLevel::Result => ("←", p.accent),
                                 };
                                 ui.label(
@@ -374,6 +390,7 @@ pub fn render_right_drawer(
     storage: Option<&Storage>,
     active_provider: AiProvider,
     has_ai_key: bool,
+    prompt_templates: &[browser_storage::AiPromptTemplate],
 ) -> Option<RightPanelAction> {
     if !state.open {
         return None;
@@ -419,10 +436,14 @@ pub fn render_right_drawer(
                     });
                     ui.add_space(6.0);
 
-                    // Multi-Tab AI Research Mode toggle (#18)
+                    // Multi-Tab & Perplexity Comet-Style Cited Research Mode toggles (#72)
                     ui.checkbox(
                         &mut state.ai_all_tabs,
                         "Research across all open tabs in this workspace",
+                    );
+                    ui.checkbox(
+                        &mut state.ai_cited_mode,
+                        "Cited Research Mode ([1], [2] inline citations)",
                     );
                     ui.add_space(6.0);
 
@@ -456,16 +477,38 @@ pub fn render_right_drawer(
                             action = Some(RightPanelAction::AskAi {
                                 prompt: sum_prompt.to_string(),
                                 all_tabs: state.ai_all_tabs,
+                                cited_mode: state.ai_cited_mode,
                             });
                         }
-                        if pill_chip(ui, "Key Takeaways", p, false).clicked() && !state.ai_loading {
-                            action = Some(RightPanelAction::AskAi {
-                                prompt: "What are the main topics and key takeaways?".to_string(),
-                                all_tabs: state.ai_all_tabs,
+                        if pill_chip(ui, "YT Transcript", p, false).clicked() && !state.ai_loading {
+                            action = Some(RightPanelAction::SummarizeYoutubeTranscript);
+                        }
+                        // #76 Prompt Templates / Custom Skills
+                        for tpl in prompt_templates.iter().take(6) {
+                            if pill_chip(ui, &tpl.name, p, false).clicked() && !state.ai_loading {
+                                action = Some(RightPanelAction::AskAi {
+                                    prompt: tpl.prompt.clone(),
+                                    all_tabs: state.ai_all_tabs,
+                                    cited_mode: state.ai_cited_mode,
+                                });
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.collapsing(RichText::new("+ Add Custom Prompt Skill").size(11.0).color(p.text_muted), |ui| {
+                        ui.add(TextEdit::singleline(&mut state.new_skill_name).hint_text("Skill name").desired_width(ui.available_width()));
+                        ui.add(TextEdit::singleline(&mut state.new_skill_prompt).hint_text("Prompt template…").desired_width(ui.available_width()));
+                        if pill_chip(ui, "Save Skill", p, true).clicked()
+                            && !state.new_skill_name.trim().is_empty()
+                            && !state.new_skill_prompt.trim().is_empty()
+                        {
+                            action = Some(RightPanelAction::AddPromptSkill {
+                                name: std::mem::take(&mut state.new_skill_name),
+                                prompt: std::mem::take(&mut state.new_skill_prompt),
                             });
                         }
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
 
                     ScrollArea::vertical()
                         .id_salt("gemini_chat_scroll")
@@ -498,6 +541,20 @@ pub fn render_right_drawer(
                                         );
                                         ui.add_space(2.0);
                                         ui.label(RichText::new(&msg.text).size(12.5).color(p.text));
+                                        // #75 Clickable YouTube timestamp jump chips inside AI replies
+                                        if !is_user {
+                                            let ts_list = crate::media_ai_tools::extract_timestamps(&msg.text);
+                                            if !ts_list.is_empty() {
+                                                ui.add_space(4.0);
+                                                ui.horizontal_wrapped(|ui| {
+                                                    for (lbl, secs) in ts_list.into_iter().take(6) {
+                                                        if pill_chip(ui, &format!("▶ {lbl}"), p, false).clicked() {
+                                                            action = Some(RightPanelAction::JumpVideoTimestamp(secs));
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        }
                                     });
                                 ui.add_space(6.0);
                             }
@@ -529,6 +586,7 @@ pub fn render_right_drawer(
                                 action = Some(RightPanelAction::AskAi {
                                     prompt,
                                     all_tabs: state.ai_all_tabs,
+                                    cited_mode: state.ai_cited_mode,
                                 });
                             }
                         });

@@ -1,3 +1,5 @@
+mod html5ever_sink;
+
 use serde::{Deserialize, Serialize};
 
 pub type NodeId = usize;
@@ -471,19 +473,69 @@ fn collapse_blank_lines(raw: &str) -> String {
     out.trim().to_string()
 }
 
+impl Document {
+    /// #96 Serialize an element subtree (e.g. inline `<svg>...</svg>`) back into XML for `resvg`.
+    pub fn serialize_subtree_xml(&self, node_id: NodeId) -> String {
+        let mut out = String::new();
+        self.serialize_xml_rec(node_id, 0, &mut out);
+        out
+    }
+
+    fn serialize_xml_rec(&self, node_id: NodeId, depth: usize, out: &mut String) {
+        if depth > 64 || node_id >= self.nodes.len() {
+            return;
+        }
+        match &self.nodes[node_id].kind {
+            NodeKind::Text(t) => out.push_str(t),
+            NodeKind::Element(el) => {
+                out.push('<');
+                out.push_str(&el.tag);
+                if el.tag == "svg" && el.attr("xmlns").is_none() {
+                    out.push_str(" xmlns=\"http://www.w3.org/2000/svg\"");
+                }
+                for (k, v) in &el.attrs {
+                    out.push(' ');
+                    out.push_str(k);
+                    out.push_str("=\"");
+                    out.push_str(&v.replace('"', "&quot;"));
+                    out.push('"');
+                }
+                out.push('>');
+                for &c in &self.nodes[node_id].children {
+                    self.serialize_xml_rec(c, depth + 1, out);
+                }
+                out.push_str("</");
+                out.push_str(&el.tag);
+                out.push('>');
+            }
+            NodeKind::Document => {
+                for &c in &self.nodes[node_id].children {
+                    self.serialize_xml_rec(c, depth + 1, out);
+                }
+            }
+        }
+    }
+}
+
 impl Default for Document {
     fn default() -> Self {
         Self::new()
     }
 }
 
-/// Parse an HTML5 document string into a compact arena DOM tree.
+/// #92 Parse an HTML5 document string using WHATWG spec-compliant `html5ever` into our arena DOM tree.
 pub fn parse_html(input: &str) -> Document {
+    html5ever_sink::parse_html_spec(input)
+}
+
+#[allow(dead_code)]
+fn parse_html_legacy(input: &str) -> Document {
     let mut parser = HtmlParser::new(input);
     parser.parse();
     parser.doc
 }
 
+#[allow(dead_code)]
 fn is_void_element(tag: &str) -> bool {
     matches!(
         tag,
@@ -504,10 +556,12 @@ fn is_void_element(tag: &str) -> bool {
     )
 }
 
+#[allow(dead_code)]
 fn is_raw_text_element(tag: &str) -> bool {
     matches!(tag, "script" | "style" | "textarea" | "title")
 }
 
+#[allow(dead_code)]
 struct HtmlParser<'a> {
     input: &'a str,
     bytes: &'a [u8],
@@ -516,6 +570,7 @@ struct HtmlParser<'a> {
     stack: Vec<NodeId>,
 }
 
+#[allow(dead_code)]
 impl<'a> HtmlParser<'a> {
     fn new(input: &'a str) -> Self {
         let doc = Document::new();

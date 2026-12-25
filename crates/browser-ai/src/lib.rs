@@ -3,9 +3,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Returned in MCP `initialize` so every connected AI client defaults to low-token DOM/code
+/// tools (`samarium_snapshot` / `samarium_markdown`) instead of burning tokens on screenshots.
+pub const MCP_SERVER_INSTRUCTIONS: &str = "Always prefer text/DOM tools over screenshots to minimize token usage and improve accuracy: use `samarium_snapshot` for navigation, clicking, and filling forms (using [e1], [e2] refs), and `samarium_markdown` for reading page content. Only call `samarium_screenshot` when the user asks to inspect visual layout, styling, or rendering bugs.";
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -363,6 +368,47 @@ pub enum RemoteCommand {
     GetNetworkRequests {
         reply: SyncSender<McpToolReply>,
     },
+    ExportPdf {
+        filename: Option<String>,
+        reply: SyncSender<McpToolReply>,
+    },
+    WaitNetworkIdle {
+        quiet_ms: u64,
+        timeout_ms: u64,
+        reply: SyncSender<McpToolReply>,
+    },
+}
+
+/// #77 Token-Efficient AX-Tree Compressor (`flashbrowse` pattern):
+/// Compacts verbose ARIA snapshot lines into ultra-dense single-line tokens (`[e1]btn:"..."`).
+pub fn compress_ax_tree(snapshot: &str, max_chars: usize) -> String {
+    let mut header = Vec::new();
+    let mut elems = Vec::new();
+    for line in snapshot.lines() {
+        let t = line.trim();
+        if t.starts_with("Title:") || t.starts_with("URL:") {
+            header.push(t.to_string());
+        } else if t.starts_with("[e") {
+            let compact = t
+                .replace(" button ", " btn:")
+                .replace(" link ", " lnk:")
+                .replace(" textbox ", " inp:")
+                .replace(" combobox ", " sel:")
+                .replace(" checkbox ", " chk:")
+                .replace(" radio ", " rad:");
+            elems.push(compact);
+        }
+    }
+    let mut out = header.join(" | ");
+    if !elems.is_empty() {
+        out.push('\n');
+        out.push_str(&elems.join("  "));
+    }
+    if out.chars().count() > max_chars {
+        out = out.chars().take(max_chars).collect();
+        out.push_str("…");
+    }
+    out
 }
 
 pub struct ControlServerHandle {
@@ -412,6 +458,7 @@ pub fn start_control_server(
     snapshot: Arc<Mutex<BrowserSnapshot>>,
     cmd_tx: Sender<RemoteCommand>,
     auth_token: Arc<Mutex<Option<String>>>,
+    no_screenshots: Arc<AtomicBool>,
     wake_ui: Arc<dyn Fn() + Send + Sync>,
 ) -> ControlServerHandle {
     let addr = format!("127.0.0.1:{port}");
@@ -428,9 +475,10 @@ pub fn start_control_server(
             let snap = snapshot.clone();
             let tx = cmd_tx.clone();
             let token = auth_token.clone();
+            let no_shots = no_screenshots.clone();
             let wake = wake_ui.clone();
             std::thread::spawn(move || {
-                handle_connection(stream, snap, tx, token, wake);
+                handle_connection(stream, snap, tx, token, no_shots, wake);
             });
         }
     });
@@ -458,6 +506,7 @@ fn handle_connection(
     snapshot: Arc<Mutex<BrowserSnapshot>>,
     cmd_tx: Sender<RemoteCommand>,
     auth_token: Arc<Mutex<Option<String>>>,
+    no_screenshots: Arc<AtomicBool>,
     wake_ui: Arc<dyn Fn() + Send + Sync>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
@@ -569,6 +618,10 @@ fn handle_connection(
     let slim_mode = query
         .split('&')
         .any(|kv| kv == "slim=1" || kv == "slim=true");
+    let no_screenshots_mode = no_screenshots.load(Ordering::Relaxed)
+        || query
+            .split('&')
+            .any(|kv| kv == "no_screenshots=1" || kv == "no_screenshots=true" || kv == "text_only=1");
 
     // Optional constant-time Bearer token check (env var or Settings token).
     // Leave GET /health accessible for local liveness checks.
@@ -732,7 +785,7 @@ fn handle_connection(
                     return;
                 }
             }
-            match handle_mcp_jsonrpc_with_opts(body, &snapshot, &cmd_tx, &*wake_ui, slim_mode) {
+            match handle_mcp_jsonrpc_full(body, &snapshot, &cmd_tx, &*wake_ui, slim_mode, no_screenshots_mode) {
                 Some(rpc_resp) => ("200 OK", rpc_resp),
                 None => {
                     let cors_hdr = match allowed_origin {
@@ -761,7 +814,33 @@ pub fn mcp_tools_list() -> Value {
 /// Returns the MCP tool schemas; when `slim` is true, advertises only the 9 core agent tools
 /// to conserve LLM context tokens while keeping all tools callable by name.
 pub fn mcp_tools_list_filtered(slim: bool) -> Value {
+    mcp_tools_list_with_options(slim, false)
+}
+
+/// Returns the MCP tool schemas with optional `slim` (core tools only) and `no_screenshots`
+/// (omits `samarium_screenshot` completely for zero-image token usage).
+pub fn mcp_tools_list_with_options(slim: bool, no_screenshots: bool) -> Value {
     let all_tools = vec![
+        json!({
+            "name": "samarium_snapshot",
+            "description": "PREFERRED DEFAULT for navigation & interaction (fast, ~500 tokens). Capture an ARIA-style interactive page snapshot with URL, title, numbered element refs ([e1], [e2], ...) for click/type/select, and visible text (skips hidden elements and password values).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "max_chars": { "type": "integer", "description": "Maximum characters to return (default 4000)" }
+                }
+            }
+        }),
+        json!({
+            "name": "samarium_markdown",
+            "description": "PREFERRED DEFAULT for reading articles & docs (low tokens). Extract the active page as clean structured Markdown (headings, links, code blocks, lists, tables; strips scripts/styles/tracking pixels).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "max_chars": { "type": "integer", "description": "Maximum characters to return (default 12000)" }
+                }
+            }
+        }),
         json!({
             "name": "samarium_list_tabs",
             "description": "List all open tabs in Samarium Browser",
@@ -801,26 +880,6 @@ pub fn mcp_tools_list_filtered(slim: bool) -> Value {
             }
         }),
         json!({
-            "name": "samarium_snapshot",
-            "description": "Capture an ARIA-style interactive page snapshot with URL, title, numbered element refs ([e1], [e2], ...) for click/type/select, and token-budgeted visible text (skips hidden elements and password values).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "max_chars": { "type": "integer", "description": "Maximum characters to return (default 4000)" }
-                }
-            }
-        }),
-        json!({
-            "name": "samarium_markdown",
-            "description": "Extract the active page as clean structured Markdown (headings, links, code blocks, lists, tables; strips scripts/styles/tracking pixels).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "max_chars": { "type": "integer", "description": "Maximum characters to return (default 12000)" }
-                }
-            }
-        }),
-        json!({
             "name": "samarium_get_page_content",
             "description": "Read the active tab's URL, title, and extracted Markdown/text content",
             "inputSchema": { "type": "object", "properties": {} }
@@ -852,7 +911,7 @@ pub fn mcp_tools_list_filtered(slim: bool) -> Value {
         }),
         json!({
             "name": "samarium_screenshot",
-            "description": "Capture a PNG screenshot of the Samarium Browser window and return it directly as an MCP image/png block (optionally saving to Pictures/Samarium).",
+            "description": "EXPENSIVE (high token usage, ~2000+ tokens/image). Use ONLY when visual/CSS/layout inspection is explicitly needed. For normal navigation, clicking, or reading, ALWAYS prefer `samarium_snapshot` or `samarium_markdown` instead.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -955,11 +1014,28 @@ pub fn mcp_tools_list_filtered(slim: bool) -> Value {
             "description": "Return recent fetch/XHR/document network requests captured from the active tab",
             "inputSchema": { "type": "object", "properties": {} }
         }),
+        json!({
+            "name": "samarium_export_pdf",
+            "description": "Export the active page to a PDF file in Downloads (returns saved path or triggers print dialog for WebView2).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "filename": { "type": "string", "description": "Optional output PDF filename" }
+                }
+            }
+        }),
+        json!({
+            "name": "samarium_wait_network_idle",
+            "description": "Wait until the active page has no in-flight fetch/XHR requests for quiet_ms (default 500ms, max 15000ms).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "quiet_ms": { "type": "integer", "description": "Quiet period in ms (default 500)" },
+                    "timeout_ms": { "type": "integer", "description": "Max wait timeout in ms (default 10000)" }
+                }
+            }
+        }),
     ];
-
-    if !slim {
-        return Value::Array(all_tools);
-    }
 
     const SLIM_ALLOW: &[&str] = &[
         "samarium_navigate",
@@ -972,16 +1048,21 @@ pub fn mcp_tools_list_filtered(slim: bool) -> Value {
         "samarium_screenshot",
         "samarium_close_tab",
     ];
-    Value::Array(
-        all_tools
-            .into_iter()
-            .filter(|t| {
-                t["name"]
-                    .as_str()
-                    .is_some_and(|n| SLIM_ALLOW.contains(&n))
-            })
-            .collect(),
-    )
+    let filtered: Vec<Value> = all_tools
+        .into_iter()
+        .filter(|t| {
+            let name = t["name"].as_str().unwrap_or("");
+            if no_screenshots && name == "samarium_screenshot" {
+                return false;
+            }
+            if slim {
+                SLIM_ALLOW.contains(&name)
+            } else {
+                true
+            }
+        })
+        .collect();
+    Value::Array(filtered)
 }
 
 fn await_reply(rrx: mpsc::Receiver<McpToolReply>, wait: Duration) -> McpToolReply {
@@ -1010,6 +1091,17 @@ pub fn handle_mcp_jsonrpc_with_opts(
     cmd_tx: &Sender<RemoteCommand>,
     wake_ui: &(dyn Fn() + Send + Sync),
     slim_mode: bool,
+) -> Option<Value> {
+    handle_mcp_jsonrpc_full(body, snapshot, cmd_tx, wake_ui, slim_mode, false)
+}
+
+pub fn handle_mcp_jsonrpc_full(
+    body: &str,
+    snapshot: &Arc<Mutex<BrowserSnapshot>>,
+    cmd_tx: &Sender<RemoteCommand>,
+    wake_ui: &(dyn Fn() + Send + Sync),
+    slim_mode: bool,
+    no_screenshots: bool,
 ) -> Option<Value> {
     let req: Value = match serde_json::from_str(body) {
         Ok(v) => v,
@@ -1043,7 +1135,8 @@ pub fn handle_mcp_jsonrpc_with_opts(
                 "result": {
                     "protocolVersion": client_proto,
                     "serverInfo": { "name": "samarium-browser", "version": env!("CARGO_PKG_VERSION") },
-                    "capabilities": { "tools": {} }
+                    "capabilities": { "tools": {} },
+                    "instructions": MCP_SERVER_INSTRUCTIONS
                 }
             })
         }
@@ -1066,7 +1159,7 @@ pub fn handle_mcp_jsonrpc_with_opts(
             "jsonrpc": "2.0",
             "id": id,
             "result": {
-                "tools": mcp_tools_list_filtered(slim_mode)
+                "tools": mcp_tools_list_with_options(slim_mode, no_screenshots)
             }
         }),
         "tools/call" => {
@@ -1164,14 +1257,18 @@ pub fn handle_mcp_jsonrpc_with_opts(
                     McpToolReply::Text("Closed tab.".to_string())
                 }
                 "samarium_screenshot" | "aether_screenshot" => {
-                    let save_to_disk = args["save_to_disk"].as_bool().unwrap_or(true);
-                    let (rtx, rrx) = mpsc::sync_channel(1);
-                    let _ = cmd_tx.send(RemoteCommand::TakeScreenshot {
-                        save_to_disk,
-                        reply: rtx,
-                    });
-                    wake_ui();
-                    await_reply(rrx, Duration::from_secs(12))
+                    if no_screenshots {
+                        McpToolReply::Error("Screenshots are disabled (text-only token-saver mode). Use `samarium_snapshot` or `samarium_markdown` instead.".to_string())
+                    } else {
+                        let save_to_disk = args["save_to_disk"].as_bool().unwrap_or(true);
+                        let (rtx, rrx) = mpsc::sync_channel(1);
+                        let _ = cmd_tx.send(RemoteCommand::TakeScreenshot {
+                            save_to_disk,
+                            reply: rtx,
+                        });
+                        wake_ui();
+                        await_reply(rrx, Duration::from_secs(12))
+                    }
                 }
                 "samarium_click" | "aether_click" => {
                     let target = target_arg();
@@ -1294,6 +1391,25 @@ pub fn handle_mcp_jsonrpc_with_opts(
                     wake_ui();
                     await_reply(rrx, Duration::from_secs(6))
                 }
+                "samarium_export_pdf" => {
+                    let filename = args["filename"].as_str().map(str::to_string);
+                    let (rtx, rrx) = mpsc::sync_channel(1);
+                    let _ = cmd_tx.send(RemoteCommand::ExportPdf { filename, reply: rtx });
+                    wake_ui();
+                    await_reply(rrx, Duration::from_secs(8))
+                }
+                "samarium_wait_network_idle" => {
+                    let quiet_ms = args["quiet_ms"].as_u64().unwrap_or(500).clamp(100, 5000);
+                    let timeout_ms = args["timeout_ms"].as_u64().unwrap_or(10_000).clamp(500, 15_000);
+                    let (rtx, rrx) = mpsc::sync_channel(1);
+                    let _ = cmd_tx.send(RemoteCommand::WaitNetworkIdle {
+                        quiet_ms,
+                        timeout_ms,
+                        reply: rtx,
+                    });
+                    wake_ui();
+                    await_reply(rrx, Duration::from_millis(timeout_ms + 2000))
+                }
                 other => McpToolReply::Error(format!("Unknown tool: {other}")),
             };
 
@@ -1346,10 +1462,10 @@ pub fn handle_mcp_jsonrpc(
     })
 }
 
-/// Runs a standard MCP stdio-to-HTTP bridge (`samarium.exe --mcp-stdio [--slim]`) so Claude Code,
-/// Claude Desktop, Codex CLI, Cursor, Windsurf, Gemini CLI, and any MCP client can
+/// Runs a standard MCP stdio-to-HTTP bridge (`samarium.exe --mcp-stdio [--slim] [--no-screenshots]`)
+/// so Claude Code, Claude Desktop, Codex CLI, Cursor, Windsurf, Gemini CLI, and any MCP client can
 /// connect directly over stdio.
-pub fn run_mcp_stdio_bridge(port: u16, slim: bool) {
+pub fn run_mcp_stdio_bridge(port: u16, slim: bool, no_screenshots: bool) {
     use std::io::BufRead;
 
     let stdin = std::io::stdin();
@@ -1358,10 +1474,17 @@ pub fn run_mcp_stdio_bridge(port: u16, slim: bool) {
         .timeout(Duration::from_secs(35))
         .build()
         .ok();
-    let endpoint = if slim {
-        format!("http://127.0.0.1:{port}/mcp?slim=1")
-    } else {
+    let mut params = Vec::new();
+    if slim {
+        params.push("slim=1");
+    }
+    if no_screenshots {
+        params.push("no_screenshots=1");
+    }
+    let endpoint = if params.is_empty() {
         format!("http://127.0.0.1:{port}/mcp")
+    } else {
+        format!("http://127.0.0.1:{port}/mcp?{}", params.join("&"))
     };
     let bearer_token = std::env::var("SAMARIUM_MCP_TOKEN")
         .ok()
@@ -1432,7 +1555,7 @@ pub fn run_mcp_stdio_bridge(port: u16, slim: bool) {
                 "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
                 "resources/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "resources": [] } }),
                 "prompts/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "prompts": [] } }),
-                "tools/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": mcp_tools_list_filtered(slim) } }),
+                "tools/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": mcp_tools_list_with_options(slim, no_screenshots) } }),
                 "tools/call" => json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -1471,7 +1594,14 @@ mod tests {
             &tx,
             &wake,
         );
-        assert!(list_resp["result"]["tools"].as_array().unwrap().len() >= 18);
+        assert!(list_resp["result"]["tools"].as_array().unwrap().len() >= 22);
+
+        let compressed = compress_ax_tree(
+            "Title: Demo\nURL: https://example.com\n\nInteractive Elements:\n[e1] button \"Submit\"\n[e2] link \"Docs\" -> https://docs.rs",
+            200,
+        );
+        assert!(compressed.contains("btn:\"Submit\""));
+        assert!(compressed.contains("lnk:\"Docs\""));
 
         let slim_resp = handle_mcp_jsonrpc_with_opts(
             r#"{"jsonrpc":"2.0","id":11,"method":"tools/list"}"#,
@@ -1506,5 +1636,50 @@ mod tests {
         assert!(!bearer_authorized(Some("Bearer wrong"), Some("secret-123")));
         assert!(!bearer_authorized(None, Some("secret-123")));
         assert!(!origin_allowed("https://evil.example"));
+    }
+
+    #[test]
+    fn mcp_instructions_and_no_screenshots_mode() {
+        let snap = Arc::new(Mutex::new(BrowserSnapshot::default()));
+        let (tx, _rx) = mpsc::channel();
+        let wake = || {};
+
+        let init = handle_mcp_jsonrpc_full(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#,
+            &snap,
+            &tx,
+            &wake,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(init["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("samarium_snapshot"));
+
+        let list = handle_mcp_jsonrpc_full(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            &snap,
+            &tx,
+            &wake,
+            true,
+            true,
+        )
+        .unwrap();
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 8);
+        assert!(tools.iter().all(|t| t["name"] != "samarium_screenshot"));
+
+        let blocked = handle_mcp_jsonrpc_full(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"samarium_screenshot"}}"#,
+            &snap,
+            &tx,
+            &wake,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(blocked["result"]["isError"], true);
     }
 }

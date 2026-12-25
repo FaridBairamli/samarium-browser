@@ -1,4 +1,4 @@
-use crate::{Bookmark, BrowserSettings, Note, Storage, StorageError, UserScript, Workspace};
+use crate::{Bookmark, BrowserSettings, Note, SiteBoost, Storage, StorageError, UserScript, Workspace};
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::STANDARD as B64;
@@ -14,6 +14,8 @@ pub struct SyncBundle {
     pub bookmarks: Vec<Bookmark>,
     pub notes: Vec<Note>,
     pub user_scripts: Vec<UserScript>,
+    #[serde(default)]
+    pub site_boosts: Vec<SiteBoost>,
     pub settings: BrowserSettings,
     pub workspaces: Vec<Workspace>,
 }
@@ -64,12 +66,14 @@ pub fn export_encrypted_sync(
         .map(|d| d.as_nanos())
         .unwrap_or(0);
 
+    let settings = storage.load_settings()?;
     let bundle = SyncBundle {
         exported_at: (now_ns / 1_000_000_000) as i64,
         bookmarks: storage.list_bookmarks()?,
         notes: storage.list_notes()?,
         user_scripts: storage.list_user_scripts()?,
-        settings: storage.load_settings()?,
+        site_boosts: settings.site_boosts.clone(),
+        settings,
         workspaces: workspaces.to_vec(),
     };
 
@@ -138,6 +142,10 @@ pub fn import_encrypted_sync(
     for script in &bundle.user_scripts {
         let _ = storage.save_user_script(&script.name, &script.match_pattern, &script.code, script.enabled);
     }
-    let _ = storage.save_settings(&bundle.settings);
+    let mut synced_settings = bundle.settings.clone();
+    if !bundle.site_boosts.is_empty() && synced_settings.site_boosts.is_empty() {
+        synced_settings.site_boosts = bundle.site_boosts.clone();
+    }
+    let _ = storage.save_settings(&synced_settings);
     Ok(bundle)
 }

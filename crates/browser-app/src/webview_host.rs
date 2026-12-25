@@ -36,7 +36,7 @@ const AUTO_WEBVIEW_DOMAINS: &[&str] = &[
 
 /// Chromium low-memory flags for WebView2 to reduce multi-process RAM overhead without 16-bit color banding.
 #[cfg(target_os = "windows")]
-const LOW_RAM_ARGS: &str = "--process-per-site --renderer-process-limit=2 --disable-background-networking --disable-gpu-shader-disk-cache --js-flags=--max-old-space-size=256";
+const LOW_RAM_ARGS: &str = "--process-per-site --renderer-process-limit=2 --disable-background-networking --disable-gpu-shader-disk-cache --js-flags=--max-old-space-size=256 --enable-features=ThirdPartyStoragePartitioning";
 
 #[derive(Debug, Clone, Default)]
 pub struct PersonaConfig {
@@ -45,7 +45,17 @@ pub struct PersonaConfig {
     pub timezone: String,
     pub anti_fingerprinting: bool,
     pub fingerprint_seed: u32,
+    pub fp_randomized: bool,
     pub cdp_port: u16,
+    pub block_webrtc_leak: bool,
+    pub spoof_sec_ch_ua: bool,
+    pub block_battery_api: bool,
+    pub clipboard_prompt: bool,
+    pub autoplay_mode: String,
+    pub spoof_geo_enabled: bool,
+    pub spoof_geo_lat: f64,
+    pub spoof_geo_lon: f64,
+    pub custom_hosts: Vec<(String, String)>,
 }
 
 impl PersonaConfig {
@@ -85,22 +95,50 @@ impl PersonaConfig {
         if self.cdp_port > 0 {
             args.push_str(&format!(" --remote-debugging-port={}", self.cdp_port));
         }
+        // #224 Custom Local Hosts File / Domain Override Rules
+        if !self.custom_hosts.is_empty() {
+            let mappings: Vec<String> = self
+                .custom_hosts
+                .iter()
+                .filter(|(d, ip)| !d.trim().is_empty() && !ip.trim().is_empty() && !d.contains([' ', '"']) && !ip.contains([' ', '"']))
+                .map(|(d, ip)| format!("MAP {} {}", d.trim(), ip.trim()))
+                .collect();
+            if !mappings.is_empty() {
+                args.push_str(&format!(" --host-resolver-rules=\"{}\"", mappings.join(",")));
+            }
+        }
         args
     }
 }
 
-fn build_anti_fingerprint_script(enabled: bool, seed: u32, timezone: &str) -> String {
-    let tz_clean = timezone.trim();
+fn build_anti_fingerprint_script(persona: &PersonaConfig) -> String {
+    let enabled = persona.anti_fingerprinting;
+    let seed = if persona.fp_randomized {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| (d.subsec_nanos() ^ (d.as_secs() as u32)).max(1))
+            .unwrap_or(persona.effective_seed())
+    } else {
+        persona.effective_seed()
+    };
+    let tz_clean = persona.timezone.trim();
     let tz_json = serde_json::to_string(tz_clean).unwrap_or_else(|_| "\"\"".to_string());
-    if !enabled && tz_clean.is_empty() {
-        return String::new();
-    }
+    let autoplay_json =
+        serde_json::to_string(persona.autoplay_mode.as_str()).unwrap_or_else(|_| "\"allow\"".into());
     format!(
         r#"(function() {{
   if (window.__samariumFpInstalled) return;
   window.__samariumFpInstalled = true;
   const FP_ENABLED = {enabled};
   const TZ_OVERRIDE = {tz_json};
+  const BLOCK_WEBRTC = {block_webrtc};
+  const SPOOF_CH = {spoof_ch};
+  const BLOCK_BATTERY = {block_battery};
+  const AUTOPLAY_MODE = {autoplay_json};
+  const GEO_ENABLED = {geo_enabled};
+  const GEO_LAT = {geo_lat};
+  const GEO_LON = {geo_lon};
+  const CLIP_PROMPT = {clip_prompt};
   let s = ({seed} >>> 0) || 1337;
   function nextRand() {{
     s = (s + 0x6D2B79F5) >>> 0;
@@ -161,6 +199,106 @@ fn build_anti_fingerprint_script(enabled: bool, seed: u32, timezone: &str) -> St
       }}, 'getChannelData');
     }} catch (_) {{}}
   }}
+  // #58 WebRTC IP Leak Guard
+  if (BLOCK_WEBRTC && typeof window.RTCPeerConnection === 'function') {{
+    try {{
+      const OrigRTC = window.RTCPeerConnection;
+      window.RTCPeerConnection = function(cfg) {{
+        const nextCfg = Object.assign({{}}, cfg || {{}}, {{ iceTransportPolicy: 'relay' }});
+        return new OrigRTC(nextCfg);
+      }};
+      window.RTCPeerConnection.prototype = OrigRTC.prototype;
+    }} catch (_) {{}}
+  }}
+  // #203 Sec-CH-UA consistency spoofer (#99 cross-platform OS platform hint)
+  if (SPOOF_CH) {{
+    try {{
+      const plat = navigator.platform && navigator.platform.includes('Mac')
+        ? 'macOS'
+        : (navigator.platform && navigator.platform.includes('Linux') ? 'Linux' : 'Windows');
+      const uaData = {{
+        brands: [{{ brand: 'Chromium', version: '134' }}, {{ brand: 'Google Chrome', version: '134' }}],
+        mobile: false,
+        platform: plat,
+        getHighEntropyValues: function() {{
+          return Promise.resolve({{ platform: plat, platformVersion: '15.0.0', architecture: 'x86', bitness: '64', mobile: false }});
+        }}
+      }};
+      Object.defineProperty(navigator, 'userAgentData', {{ get: () => uaData, configurable: true }});
+    }} catch (_) {{}}
+  }}
+  // #206 Battery Status API Blocker
+  if (BLOCK_BATTERY && navigator && typeof navigator.getBattery === 'function') {{
+    try {{
+      navigator.getBattery = maskNative(() => Promise.reject(new DOMException('Battery API blocked by Samarium')), 'getBattery');
+    }} catch (_) {{}}
+  }}
+  // #209 Per-Site Autoplay Policy
+  if (AUTOPLAY_MODE !== 'allow' && typeof HTMLMediaElement !== 'undefined') {{
+    try {{
+      const origPlay = HTMLMediaElement.prototype.play;
+      HTMLMediaElement.prototype.play = function() {{
+        if (AUTOPLAY_MODE === 'block_all') return Promise.reject(new DOMException('Autoplay blocked by Samarium'));
+        if (AUTOPLAY_MODE === 'block_audio' && !this.muted) {{ this.muted = true; }}
+        return origPlay.apply(this, arguments);
+      }};
+    }} catch (_) {{}}
+  }}
+  // #210 Live Camera / Mic / Screen-Share Active Indicator + Kill Switch
+  window.__samariumActiveStreams = [];
+  window.__samariumKillMediaDevices = function() {{
+    try {{
+      for (const st of window.__samariumActiveStreams) {{
+        st.getTracks().forEach(t => t.stop());
+      }}
+      window.__samariumActiveStreams = [];
+      if (window.ipc) window.ipc.postMessage(JSON.stringify({{ type: 'media_device', active: false, kind: '' }}));
+    }} catch (_) {{}}
+  }};
+  if (navigator && navigator.mediaDevices) {{
+    ['getUserMedia', 'getDisplayMedia'].forEach(function(fnName) {{
+      const orig = navigator.mediaDevices[fnName];
+      if (typeof orig === 'function') {{
+        navigator.mediaDevices[fnName] = function() {{
+          return orig.apply(this, arguments).then(function(stream) {{
+            window.__samariumActiveStreams.push(stream);
+            if (window.ipc) window.ipc.postMessage(JSON.stringify({{ type: 'media_device', active: true, kind: fnName }}));
+            stream.getTracks().forEach(function(tr) {{
+              tr.addEventListener('ended', function() {{
+                const anyLive = window.__samariumActiveStreams.some(s => s.getTracks().some(x => x.readyState === 'live'));
+                if (!anyLive && window.ipc) window.ipc.postMessage(JSON.stringify({{ type: 'media_device', active: false, kind: '' }}));
+              }});
+            }});
+            return stream;
+          }});
+        }};
+      }}
+    }});
+  }}
+  // #211 Geolocation Spoofing
+  if (GEO_ENABLED && navigator && navigator.geolocation) {{
+    try {{
+      const fakePos = function() {{
+        return {{ coords: {{ latitude: GEO_LAT, longitude: GEO_LON, accuracy: 25, altitude: null, heading: null, speed: null }}, timestamp: Date.now() }};
+      }};
+      navigator.geolocation.getCurrentPosition = function(ok) {{ if (ok) setTimeout(() => ok(fakePos()), 15); }};
+      navigator.geolocation.watchPosition = function(ok) {{ if (ok) setTimeout(() => ok(fakePos()), 15); return 1; }};
+    }} catch (_) {{}}
+  }}
+  // #208 Clipboard Read/Write Permission Prompt
+  if (CLIP_PROMPT && navigator && navigator.clipboard) {{
+    ['readText', 'writeText'].forEach(function(fnName) {{
+      const orig = navigator.clipboard[fnName];
+      if (typeof orig === 'function') {{
+        navigator.clipboard[fnName] = function() {{
+          if (!window.confirm('Allow ' + (location.hostname || 'this site') + ' to access clipboard (' + fnName + ')?')) {{
+            return Promise.reject(new DOMException('Clipboard access denied by Samarium'));
+          }}
+          return orig.apply(this, arguments);
+        }};
+      }}
+    }});
+  }}
   if (TZ_OVERRIDE) {{
     try {{
       const origResolved = Intl.DateTimeFormat.prototype.resolvedOptions;
@@ -174,6 +312,14 @@ fn build_anti_fingerprint_script(enabled: bool, seed: u32, timezone: &str) -> St
 }})();"#,
         enabled = if enabled { "true" } else { "false" },
         tz_json = tz_json,
+        block_webrtc = if persona.block_webrtc_leak { "true" } else { "false" },
+        spoof_ch = if persona.spoof_sec_ch_ua { "true" } else { "false" },
+        block_battery = if persona.block_battery_api { "true" } else { "false" },
+        autoplay_json = autoplay_json,
+        geo_enabled = if persona.spoof_geo_enabled { "true" } else { "false" },
+        geo_lat = persona.spoof_geo_lat,
+        geo_lon = persona.spoof_geo_lon,
+        clip_prompt = if persona.clipboard_prompt { "true" } else { "false" },
         seed = seed
     )
 }
@@ -183,9 +329,54 @@ pub enum WebViewIpcEvent {
     AdBlocked { tab_id: u64, delta: usize },
     AudioState { tab_id: u64, playing: bool },
     FindCount { count: usize },
-    OpenNewTab { tab_id: u64, url: String },
+    OpenNewTab { tab_id: u64, url: String, background: bool },
+    OpenInSplit { tab_id: u64, url: String },
+    PipState {
+        tab_id: u64,
+        active: bool,
+        paused: bool,
+        muted: bool,
+        rate: f32,
+        current_time: f32,
+        duration: f32,
+        title: String,
+    },
+    DownloadStarted {
+        url: String,
+        filename: String,
+        save_path: String,
+    },
+    DownloadCompleted {
+        url: String,
+        save_path: String,
+        success: bool,
+    },
+    PageContextMenu {
+        tab_id: u64,
+        x: f32,
+        y: f32,
+        href: Option<String>,
+        selection: String,
+        img_src: Option<String>,
+    },
+    NavigationHop {
+        tab_id: u64,
+        url: String,
+    },
+    MediaDeviceActive {
+        tab_id: u64,
+        active: bool,
+        kind: String,
+    },
+    CookieJarSnapshot {
+        cookies: String,
+    },
+    ElementZapped {
+        domain: String,
+        selector: String,
+    },
     RpcResult { req_id: u64, ok: bool, value: String },
-    PageSummary { tab_id: u64, title: String, url: String, markdown: String },
+    PageSummary { tab_id: u64, title: String, url: String, markdown: String, scroll_y: f32 },
 }
 
 /// Builds the cached `document_start` WebView2 Shield + Telemetry script once per process.
@@ -447,16 +638,75 @@ fn build_webview_init_script(
     postIpc({{ type: 'audio', playing: !window.__samariumMuted && lastAudioPlaying }});
   }};
 
+  function reportPipState(v, active) {{
+    try {{
+      postIpc({{
+        type: 'pip_state',
+        active: !!active,
+        paused: v ? !!v.paused : true,
+        muted: v ? !!v.muted : false,
+        rate: v && isFinite(v.playbackRate) ? v.playbackRate : 1.0,
+        current_time: v && isFinite(v.currentTime) ? v.currentTime : 0,
+        duration: v && isFinite(v.duration) ? v.duration : 0,
+        title: String(document.title || '').slice(0, 120)
+      }});
+    }} catch (_) {{}}
+  }}
+
   window.__samariumTogglePip = function() {{
     if (document.pictureInPictureElement) {{
-      document.exitPictureInPicture().catch(function() {{}});
+      const v = document.pictureInPictureElement;
+      document.exitPictureInPicture().then(function() {{ reportPipState(v, false); }}).catch(function() {{}});
       return;
     }}
     const v = document.querySelector('video');
     if (v && typeof v.requestPictureInPicture === 'function') {{
-      v.requestPictureInPicture().catch(function() {{}});
+      v.requestPictureInPicture().then(function() {{
+        reportPipState(v, true);
+        if (!v.__samariumPipBound) {{
+          v.__samariumPipBound = true;
+          v.addEventListener('leavepictureinpicture', function() {{ reportPipState(v, false); }});
+          v.addEventListener('play', function() {{ if (document.pictureInPictureElement === v) reportPipState(v, true); }});
+          v.addEventListener('pause', function() {{ if (document.pictureInPictureElement === v) reportPipState(v, true); }});
+          v.addEventListener('ratechange', function() {{ if (document.pictureInPictureElement === v) reportPipState(v, true); }});
+        }}
+      }}).catch(function() {{}});
     }}
   }};
+
+  window.__samariumPipAction = function(action) {{
+    const v = document.pictureInPictureElement || document.querySelector('video');
+    if (!v) return;
+    if (action === 'toggle_play') {{
+      if (v.paused) v.play().catch(function() {{}});
+      else v.pause();
+    }} else if (action === 'seek_back') {{
+      v.currentTime = Math.max(0, (v.currentTime || 0) - 10);
+    }} else if (action === 'seek_fwd') {{
+      const dur = isFinite(v.duration) ? v.duration : (v.currentTime || 0) + 10;
+      v.currentTime = Math.min(dur, (v.currentTime || 0) + 10);
+    }} else if (action === 'toggle_mute') {{
+      v.muted = !v.muted;
+    }} else if (action === 'cycle_rate') {{
+      const rates = [1.0, 1.25, 1.5, 2.0];
+      const idx = rates.findIndex(function(r) {{ return Math.abs(r - (v.playbackRate || 1.0)) < 0.05; }});
+      v.playbackRate = rates[(idx + 1) % rates.length];
+    }} else if (action === 'exit') {{
+      if (document.pictureInPictureElement) {{
+        document.exitPictureInPicture().then(function() {{ reportPipState(v, false); }}).catch(function() {{}});
+      }} else {{
+        reportPipState(v, false);
+      }}
+      return;
+    }}
+    reportPipState(v, !!document.pictureInPictureElement);
+  }};
+
+  setInterval(function() {{
+    if (document.pictureInPictureElement) {{
+      reportPipState(document.pictureInPictureElement, true);
+    }}
+  }}, 1200);
 
   window.__samariumFind = function(q, backwards) {{
     if (!q) {{
@@ -719,6 +969,23 @@ fn build_webview_init_script(
     }}
   }}
 
+  // Track in-flight network count for samarium_wait_network_idle (#78) + visual agent highlight (#80)
+  window.__samariumInFlight = 0;
+  window.__samariumLastNetActivity = Date.now();
+  function flashAgentHighlight(el) {{
+    try {{
+      if (!el || !el.style) return;
+      const prev = el.style.outline;
+      const prevShadow = el.style.boxShadow;
+      el.style.outline = '2px solid #10b981';
+      el.style.boxShadow = '0 0 12px rgba(16, 185, 129, 0.55)';
+      setTimeout(function() {{
+        el.style.outline = prev;
+        el.style.boxShadow = prevShadow;
+      }}, 900);
+    }} catch (_) {{}}
+  }}
+
   window.__samariumRpc = function(reqId, kind, payload) {{
     function reply(ok, val) {{
       postIpc({{ type: 'rpc_result', id: reqId, ok: !!ok, value: String(val == null ? '' : val) }});
@@ -736,12 +1003,14 @@ fn build_webview_init_script(
         const el = resolveTarget(payload.target);
         if (!el) return reply(false, 'Element not found (take a fresh samarium_snapshot if page changed): ' + payload.target);
         if (el.scrollIntoView) el.scrollIntoView({{ block: 'center', behavior: 'instant' }});
+        flashAgentHighlight(el);
         el.click();
         reply(true, 'Clicked ' + payload.target + ' (<' + (el.tagName || '').toLowerCase() + '>)');
       }} else if (kind === 'type') {{
         const el = resolveTarget(payload.target);
         if (!el) return reply(false, 'Element not found: ' + payload.target);
         if (el.scrollIntoView) el.scrollIntoView({{ block: 'center', behavior: 'instant' }});
+        flashAgentHighlight(el);
         el.focus();
         setInputVal(el, String(payload.text || ''), payload.clear_first !== false);
         if (payload.submit) {{
@@ -808,6 +1077,37 @@ fn build_webview_init_script(
           setTimeout(check, 100);
         }};
         check();
+      }} else if (kind === 'wait_network_idle') {{
+        const quietMs = (payload && payload.quiet_ms) || 500;
+        const deadline = Date.now() + ((payload && payload.timeout_ms) || 10000);
+        const pollIdle = function() {{
+          const since = Date.now() - (window.__samariumLastNetActivity || 0);
+          if ((window.__samariumInFlight || 0) <= 0 && since >= quietMs && document.readyState === 'complete') {{
+            return reply(true, 'Network idle for ' + quietMs + 'ms');
+          }}
+          if (Date.now() >= deadline) {{
+            return reply(true, 'Network idle timeout reached (proceeding)');
+          }}
+          setTimeout(pollIdle, 120);
+        }};
+        pollIdle();
+      }} else if (kind === 'yt_transcript') {{
+        try {{
+          const segs = Array.from(document.querySelectorAll('ytd-transcript-segment-renderer')).slice(0, 120);
+          if (segs.length) {{
+            const txt = segs.map(function(s) {{
+              const t = (s.querySelector('.segment-timestamp') && s.querySelector('.segment-timestamp').innerText || '').trim();
+              const b = (s.querySelector('.segment-text') && s.querySelector('.segment-text').innerText || '').trim();
+              return t + ' ' + b;
+            }}).join('\n');
+            return reply(true, txt);
+          }}
+          const title = document.title || '';
+          const desc = (document.querySelector('#description-inline-expander, #description') && document.querySelector('#description-inline-expander, #description').innerText) || '';
+          reply(true, 'Title: ' + title + '\n\nDescription/Chapters:\n' + desc.slice(0, 6000));
+        }} catch (e) {{
+          reply(false, String(e));
+        }}
       }} else if (kind === 'eval_js') {{
         const code = String(payload.code || '');
         let settled = false;
@@ -842,22 +1142,76 @@ fn build_webview_init_script(
     }}
   }};
 
-  // Periodically sync active page title/URL/Markdown to Samarium for Multi-AI Sidebar & Web Clipper
+  // Periodically sync active page title/URL/Markdown/scrollY to Samarium for Multi-AI Sidebar, Web Clipper & Duplicate Scroll Clone
   let lastSummaryKey = '';
   function publishPageSummary() {{
     try {{
       const title = String(document.title || '').slice(0, 256);
       const href = String(location.href || '');
       const md = window.__samariumToMarkdown(12000);
-      const key = title + '|' + href + '|' + md.length;
+      const scrollY = Math.max(0, Math.round(window.scrollY || window.pageYOffset || 0));
+      const key = title + '|' + href + '|' + md.length + '|' + Math.round(scrollY / 40);
       if (key !== lastSummaryKey && href && !href.startsWith('about:')) {{
         lastSummaryKey = key;
-        postIpc({{ type: 'page_summary', title: title, url: href, markdown: md }});
+        postIpc({{ type: 'page_summary', title: title, url: href, markdown: md, scroll_y: scrollY }});
       }}
     }} catch (_) {{}}
   }}
   setInterval(publishPageSummary, 2500);
   window.addEventListener('load', function() {{ setTimeout(publishPageSummary, 500); }}, {{ once: true }});
+
+  // Intercept middle-click, Ctrl+Click (background tab), Alt+Shift+Click (Split-Screen), and Custom Right-Click Context Menu (#33)
+  function findAnchorHref(target) {{
+    if (!target || typeof target.closest !== 'function') return null;
+    const a = target.closest('a[href]');
+    if (!a || !a.href) return null;
+    if (a.href.startsWith('http://') || a.href.startsWith('https://')) return a.href;
+    return null;
+  }}
+  document.addEventListener('contextmenu', function(e) {{
+    if (window.__samariumCustomCtxMenu === false || e.shiftKey) return;
+    e.preventDefault();
+    const href = findAnchorHref(e.target);
+    const img = e.target && e.target.closest ? e.target.closest('img[src]') : null;
+    const sel = (window.getSelection && String(window.getSelection() || '').trim()) || '';
+    postIpc({{
+      type: 'context_menu',
+      x: e.clientX || 0,
+      y: e.clientY || 0,
+      href: href,
+      selection: sel.slice(0, 600),
+      img_src: img && img.src ? String(img.src) : null
+    }});
+  }}, true);
+  document.addEventListener('auxclick', function(e) {{
+    if (e.button === 1) {{
+      const href = findAnchorHref(e.target);
+      if (href) {{
+        e.preventDefault();
+        e.stopPropagation();
+        postIpc({{ type: 'open_bg_tab', url: href }});
+      }}
+    }}
+  }}, true);
+  document.addEventListener('click', function(e) {{
+    if (e.button === 0 && e.altKey && e.shiftKey) {{
+      const href = findAnchorHref(e.target);
+      if (href) {{
+        e.preventDefault();
+        e.stopPropagation();
+        postIpc({{ type: 'open_split_tab', url: href }});
+      }}
+      return;
+    }}
+    if (e.button === 0 && (e.ctrlKey || e.metaKey) && !e.altKey) {{
+      const href = findAnchorHref(e.target);
+      if (href) {{
+        e.preventDefault();
+        e.stopPropagation();
+        postIpc({{ type: 'open_bg_tab', url: href }});
+      }}
+    }}
+  }}, true);
 
   syncCosmeticStyle();
   if (document.readyState === 'loading') {{
@@ -964,11 +1318,7 @@ fn build_webview_init_script(
 }})();"#
     );
 
-    let fp_script = build_anti_fingerprint_script(
-        persona.anti_fingerprinting,
-        persona.effective_seed(),
-        &persona.timezone,
-    );
+    let fp_script = build_anti_fingerprint_script(persona);
 
     format!(
         "window.__samariumAdblockEnabled = {};\nwindow.__samariumAutoRejectCookies = {};\nwindow.__samariumAllowlist = {};\nwindow.__samariumCustomRules = {};\n{}\n{}\n{}\n{}",
@@ -1002,18 +1352,32 @@ struct ManagedWebView {
     last_bounds: Option<Rect>,
     last_active: Instant,
     visible: bool,
+    container: Option<String>,
+}
+
+/// Describes one WebView2 surface that should be visible in the current frame
+/// (active tab, up to 3 extra split panes, or a persistent sidebar web panel).
+pub struct WebViewSlot<'a> {
+    pub tab_id: u64,
+    pub url: &'a str,
+    pub rect: Rect,
+    pub zoom_percent: u32,
+    pub container: Option<&'a str>,
 }
 
 /// Manages native Windows Edge WebView2 child surfaces with aggressive RAM saving,
-/// 3-layer Ad & Tracker Shield, IPC telemetry, cookie rejection, PiP, zoom, find, and autofill.
+/// multi-pane Split View, isolated Multi-Account Containers, 3-layer Ad & Tracker Shield,
+/// IPC telemetry, cookie rejection, PiP, zoom, find, and autofill.
 pub struct WebViewHost {
     web_context: WebContext,
+    container_contexts: HashMap<String, WebContext>,
     views: HashMap<u64, ManagedWebView>,
     adblock_enabled: Arc<AtomicBool>,
     auto_reject_cookies: Arc<AtomicBool>,
     allowlist: Arc<Mutex<Vec<String>>>,
     custom_rules: Arc<Mutex<Vec<String>>>,
     plugins: Arc<Mutex<Vec<browser_plugins::PluginManifest>>>,
+    download_dir: Arc<Mutex<std::path::PathBuf>>,
     persona: PersonaConfig,
     ipc_tx: Option<Sender<WebViewIpcEvent>>,
 }
@@ -1038,14 +1402,26 @@ impl WebViewHost {
             .map(|p| p.data_dir().join(&subdir));
         Self {
             web_context: WebContext::new(data_dir),
+            container_contexts: HashMap::new(),
             views: HashMap::new(),
             adblock_enabled: Arc::new(AtomicBool::new(adblock_enabled)),
             auto_reject_cookies: Arc::new(AtomicBool::new(auto_reject_cookies)),
             allowlist: Arc::new(Mutex::new(allowlist)),
             custom_rules: Arc::new(Mutex::new(custom_rules)),
             plugins: Arc::new(Mutex::new(Vec::new())),
+            download_dir: Arc::new(Mutex::new(
+                directories::UserDirs::new()
+                    .and_then(|u| u.download_dir().map(|p| p.to_path_buf()))
+                    .unwrap_or_else(|| std::path::PathBuf::from("C:\\Users\\Downloads")),
+            )),
             persona,
             ipc_tx,
+        }
+    }
+
+    pub fn set_download_dir(&self, dir: &str) {
+        if let Ok(mut g) = self.download_dir.lock() {
+            *g = std::path::PathBuf::from(dir);
         }
     }
 
@@ -1058,6 +1434,7 @@ impl WebViewHost {
         let data_dir = directories::ProjectDirs::from("dev", "Samarium", "SamariumBrowser")
             .map(|p| p.data_dir().join(&subdir));
         self.web_context = WebContext::new(data_dir);
+        self.container_contexts.clear();
         self.persona = persona;
     }
 
@@ -1105,19 +1482,19 @@ impl WebViewHost {
         self.views.contains_key(&tab_id)
     }
 
-    /// Ensure a child WebView2 exists for `tab_id`, navigate if URL changed, sync bounds, and show it.
-    pub fn show_for_tab(
+    /// Ensure all requested WebView2 slots (1..=4 split panes + optional sidebar web panel)
+    /// are created, positioned, and visible simultaneously, while hiding all other views.
+    pub fn sync_visible_views(
         &mut self,
-        tab_id: u64,
-        url: &str,
-        viewport_rect: Rect,
-        zoom_percent: u32,
+        slots: &[WebViewSlot<'_>],
         frame: &eframe::Frame,
-    ) -> Result<(), String> {
+    ) -> Vec<(u64, String)> {
         let now = Instant::now();
+        let wanted_ids: std::collections::HashSet<u64> = slots.iter().map(|s| s.tab_id).collect();
+        let max_live = slots.len().max(2);
 
         for (&id, managed) in &mut self.views {
-            if id != tab_id && managed.visible {
+            if !wanted_ids.contains(&id) && managed.visible {
                 let _ = managed.webview.set_visible(false);
                 managed.visible = false;
             }
@@ -1126,50 +1503,89 @@ impl WebViewHost {
         let stale_ids: Vec<u64> = self
             .views
             .iter()
-            .filter(|&(&id, m)| id != tab_id && m.last_active.elapsed().as_secs() >= 30)
+            .filter(|&(&id, m)| !wanted_ids.contains(&id) && m.last_active.elapsed().as_secs() >= 30)
             .map(|(&id, _)| id)
             .collect();
         for id in stale_ids {
             self.views.remove(&id);
         }
 
+        let mut errors = Vec::new();
+        for slot in slots {
+            let tab_id = slot.tab_id;
+            let url = slot.url;
+            let viewport_rect = slot.rect;
+            let zoom_percent = slot.zoom_percent;
+            let container_opt = slot.container.map(|c| c.to_string());
+            let wry_rect = to_wry_rect(viewport_rect);
+
+            // If a tab's container changed, recreate its WebView under the isolated WebContext
+            if let Some(existing) = self.views.get(&tab_id) {
+                if existing.container != container_opt {
+                    if let Some(old) = self.views.remove(&tab_id) {
+                        let _ = old.webview.set_visible(false);
+                    }
+                }
+            }
+
+            if let Some(managed) = self.views.get_mut(&tab_id) {
+                managed.last_active = now;
+                if managed.last_url != url {
+                    let _ = managed.webview.load_url(url);
+                    managed.last_url = url.to_string();
+                }
+                let bounds_changed = managed
+                    .last_bounds
+                    .map(|r| {
+                        (r.min - viewport_rect.min).length() > 0.5
+                            || (r.size() - viewport_rect.size()).length() > 0.5
+                    })
+                    .unwrap_or(true);
+                if bounds_changed {
+                    let _ = managed.webview.set_bounds(wry_rect);
+                    managed.last_bounds = Some(viewport_rect);
+                }
+                if !managed.visible {
+                    let _ = managed.webview.set_visible(true);
+                    managed.visible = true;
+                }
+                continue;
+            }
+
+            while self.views.len() >= max_live {
+                if let Some((&oldest_id, _)) = self
+                    .views
+                    .iter()
+                    .filter(|&(&id, _)| !wanted_ids.contains(&id))
+                    .min_by_key(|(_, m)| m.last_active)
+                {
+                    self.views.remove(&oldest_id);
+                } else {
+                    break;
+                }
+            }
+
+            match self.create_webview(tab_id, url, viewport_rect, zoom_percent, container_opt.as_deref(), frame) {
+                Ok(managed) => {
+                    self.views.insert(tab_id, managed);
+                }
+                Err(e) => errors.push((tab_id, e)),
+            }
+        }
+        errors
+    }
+
+    fn create_webview(
+        &mut self,
+        tab_id: u64,
+        url: &str,
+        viewport_rect: Rect,
+        zoom_percent: u32,
+        container: Option<&str>,
+        frame: &eframe::Frame,
+    ) -> Result<ManagedWebView, String> {
+        let now = Instant::now();
         let wry_rect = to_wry_rect(viewport_rect);
-
-        if let Some(managed) = self.views.get_mut(&tab_id) {
-            managed.last_active = now;
-            if managed.last_url != url {
-                let _ = managed.webview.load_url(url);
-                managed.last_url = url.to_string();
-            }
-            let bounds_changed = managed
-                .last_bounds
-                .map(|r| {
-                    (r.min - viewport_rect.min).length() > 0.5
-                        || (r.size() - viewport_rect.size()).length() > 0.5
-                })
-                .unwrap_or(true);
-            if bounds_changed {
-                let _ = managed.webview.set_bounds(wry_rect);
-                managed.last_bounds = Some(viewport_rect);
-            }
-            if !managed.visible {
-                let _ = managed.webview.set_visible(true);
-                managed.visible = true;
-            }
-            return Ok(());
-        }
-
-        if self.views.len() >= 2 {
-            if let Some((&oldest_id, _)) = self
-                .views
-                .iter()
-                .filter(|&(&id, _)| id != tab_id)
-                .min_by_key(|(_, m)| m.last_active)
-            {
-                self.views.remove(&oldest_id);
-            }
-        }
-
         let adblock_flag_nav = Arc::clone(&self.adblock_enabled);
         let adblock_flag_popup = Arc::clone(&self.adblock_enabled);
         let allow_vec = self.allowlist.lock().map(|g| g.clone()).unwrap_or_default();
@@ -1190,8 +1606,28 @@ impl WebViewHost {
         );
         let ipc_tx = self.ipc_tx.clone();
         let ipc_tx_new_win = self.ipc_tx.clone();
+        let ipc_tx_nav = self.ipc_tx.clone();
+        let ipc_tx_dl_start = self.ipc_tx.clone();
+        let ipc_tx_dl_done = self.ipc_tx.clone();
+        let dl_dir_ref = Arc::clone(&self.download_dir);
 
-        let builder = WebViewBuilder::with_web_context(&mut self.web_context)
+        let web_ctx: &mut WebContext = if let Some(cid) = container.filter(|c| !c.trim().is_empty()) {
+            let clean: String = cid
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            let key = if clean.is_empty() { "default".to_string() } else { clean };
+            let subdir = format!("{}_container_{}", self.persona.sanitized_profile_dir(), key);
+            self.container_contexts.entry(key).or_insert_with(|| {
+                let dir = directories::ProjectDirs::from("dev", "Samarium", "SamariumBrowser")
+                    .map(|p| p.data_dir().join(&subdir));
+                WebContext::new(dir)
+            })
+        } else {
+            &mut self.web_context
+        };
+
+        let builder = WebViewBuilder::with_web_context(web_ctx)
             .with_url(url)
             .with_bounds(wry_rect)
             .with_autoplay(true)
@@ -1219,15 +1655,73 @@ impl WebViewHost {
                                 let value = val["value"].as_str().unwrap_or("").to_string();
                                 let _ = tx.send(WebViewIpcEvent::RpcResult { req_id, ok, value });
                             }
+                            "open_bg_tab" => {
+                                let url = val["url"].as_str().unwrap_or("").to_string();
+                                if url.starts_with("http://") || url.starts_with("https://") {
+                                    let _ = tx.send(WebViewIpcEvent::OpenNewTab {
+                                        tab_id,
+                                        url,
+                                        background: true,
+                                    });
+                                }
+                            }
+                            "open_split_tab" => {
+                                let url = val["url"].as_str().unwrap_or("").to_string();
+                                if url.starts_with("http://") || url.starts_with("https://") {
+                                    let _ = tx.send(WebViewIpcEvent::OpenInSplit { tab_id, url });
+                                }
+                            }
+                            "pip_state" => {
+                                let _ = tx.send(WebViewIpcEvent::PipState {
+                                    tab_id,
+                                    active: val["active"].as_bool().unwrap_or(false),
+                                    paused: val["paused"].as_bool().unwrap_or(false),
+                                    muted: val["muted"].as_bool().unwrap_or(false),
+                                    rate: val["rate"].as_f64().unwrap_or(1.0) as f32,
+                                    current_time: val["current_time"].as_f64().unwrap_or(0.0) as f32,
+                                    duration: val["duration"].as_f64().unwrap_or(0.0) as f32,
+                                    title: val["title"].as_str().unwrap_or("").to_string(),
+                                });
+                            }
+                            "context_menu" => {
+                                let _ = tx.send(WebViewIpcEvent::PageContextMenu {
+                                    tab_id,
+                                    x: val["x"].as_f64().unwrap_or(0.0) as f32,
+                                    y: val["y"].as_f64().unwrap_or(0.0) as f32,
+                                    href: val["href"].as_str().map(str::to_string),
+                                    selection: val["selection"].as_str().unwrap_or("").to_string(),
+                                    img_src: val["img_src"].as_str().map(str::to_string),
+                                });
+                            }
+                            "media_device" => {
+                                let _ = tx.send(WebViewIpcEvent::MediaDeviceActive {
+                                    tab_id,
+                                    active: val["active"].as_bool().unwrap_or(false),
+                                    kind: val["kind"].as_str().unwrap_or("").to_string(),
+                                });
+                            }
+                            "cookie_jar" => {
+                                let _ = tx.send(WebViewIpcEvent::CookieJarSnapshot {
+                                    cookies: val["cookies"].as_str().unwrap_or("").to_string(),
+                                });
+                            }
+                            "element_zapped" => {
+                                let _ = tx.send(WebViewIpcEvent::ElementZapped {
+                                    domain: val["domain"].as_str().unwrap_or("").to_string(),
+                                    selector: val["selector"].as_str().unwrap_or("").to_string(),
+                                });
+                            }
                             "page_summary" => {
                                 let title = val["title"].as_str().unwrap_or("").to_string();
                                 let url = val["url"].as_str().unwrap_or("").to_string();
                                 let markdown = val["markdown"].as_str().unwrap_or("").to_string();
+                                let scroll_y = val["scroll_y"].as_f64().unwrap_or(0.0) as f32;
                                 let _ = tx.send(WebViewIpcEvent::PageSummary {
                                     tab_id,
                                     title,
                                     url,
                                     markdown,
+                                    scroll_y,
                                 });
                             }
                             _ => {}
@@ -1242,7 +1736,53 @@ impl WebViewHost {
                         return false;
                     }
                 }
+                if nav_url.starts_with("http://") || nav_url.starts_with("https://") {
+                    if let Some(tx) = &ipc_tx_nav {
+                        let _ = tx.send(WebViewIpcEvent::NavigationHop {
+                            tab_id,
+                            url: nav_url,
+                        });
+                    }
+                }
                 true
+            })
+            .with_download_started_handler(move |url, dest_path| {
+                let filename = dest_path
+                    .file_name()
+                    .map(|f| f.to_string_lossy().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        url.rsplit('/')
+                            .next()
+                            .unwrap_or("download.bin")
+                            .split('?')
+                            .next()
+                            .unwrap_or("download.bin")
+                            .to_string()
+                    });
+                if let Ok(base_dir) = dl_dir_ref.lock() {
+                    let _ = std::fs::create_dir_all(&*base_dir);
+                    *dest_path = base_dir.join(&filename);
+                }
+                if let Some(tx) = &ipc_tx_dl_start {
+                    let _ = tx.send(WebViewIpcEvent::DownloadStarted {
+                        url,
+                        filename,
+                        save_path: dest_path.to_string_lossy().to_string(),
+                    });
+                }
+                true
+            })
+            .with_download_completed_handler(move |url, path, success| {
+                if let Some(tx) = &ipc_tx_dl_done {
+                    let _ = tx.send(WebViewIpcEvent::DownloadCompleted {
+                        url,
+                        save_path: path
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_default(),
+                        success,
+                    });
+                }
             })
             .with_new_window_req_handler(move |popup_url| {
                 if adblock_flag_popup.load(Ordering::Relaxed) {
@@ -1256,6 +1796,7 @@ impl WebViewHost {
                         let _ = tx.send(WebViewIpcEvent::OpenNewTab {
                             tab_id,
                             url: popup_url,
+                            background: true,
                         });
                     }
                 }
@@ -1271,17 +1812,14 @@ impl WebViewHost {
             .build_as_child(frame)
             .map_err(|e| format!("WebView2 init failed: {e}"))?;
 
-        self.views.insert(
-            tab_id,
-            ManagedWebView {
-                webview,
-                last_url: url.to_string(),
-                last_bounds: Some(viewport_rect),
-                last_active: now,
-                visible: true,
-            },
-        );
-        Ok(())
+        Ok(ManagedWebView {
+            webview,
+            last_url: url.to_string(),
+            last_bounds: Some(viewport_rect),
+            last_active: now,
+            visible: true,
+            container: container.map(|c| c.to_string()),
+        })
     }
 
     pub fn hide_all(&mut self) {
@@ -1335,6 +1873,169 @@ impl WebViewHost {
         }
     }
 
+    pub fn print_page(&self, tab_id: u64) {
+        if let Some(managed) = self.views.get(&tab_id) {
+            let _ = managed.webview.evaluate_script("window.print()");
+        }
+    }
+
+    pub fn kill_media_devices(&self, tab_id: u64) {
+        if let Some(managed) = self.views.get(&tab_id) {
+            let _ = managed.webview.evaluate_script(
+                "if (window.__samariumKillMediaDevices) window.__samariumKillMediaDevices();",
+            );
+        }
+    }
+
+    pub fn clear_tab_site_data(&self, tab_id: u64) {
+        if let Some(managed) = self.views.get(&tab_id) {
+            let _ = managed.webview.evaluate_script(
+                "try{localStorage.clear();sessionStorage.clear();document.cookie.split(';').forEach(c=>{const k=c.split('=')[0].trim();if(k)document.cookie=k+'=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/';});}catch(_){}",
+            );
+        }
+    }
+
+    pub fn request_cookie_jar(&self, tab_id: u64) {
+        if let Some(managed) = self.views.get(&tab_id) {
+            let _ = managed.webview.evaluate_script(
+                "if(window.ipc) window.ipc.postMessage(JSON.stringify({type:'cookie_jar', cookies: document.cookie || ''}));",
+            );
+        }
+    }
+
+    pub fn delete_cookie(&self, tab_id: u64, name: &str) {
+        if let Some(managed) = self.views.get(&tab_id) {
+            let n = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".into());
+            let js = format!(
+                "document.cookie = {n} + '=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/'; if(window.ipc) window.ipc.postMessage(JSON.stringify({{type:'cookie_jar', cookies: document.cookie || ''}}));"
+            );
+            let _ = managed.webview.evaluate_script(&js);
+        }
+    }
+
+    /// #61 Inject live Zen/Arc Boost CSS into a WebView2 tab
+    pub fn apply_site_boost_css(&self, tab_id: u64, css: &str) {
+        if let Some(managed) = self.views.get(&tab_id) {
+            let c_json = serde_json::to_string(css).unwrap_or_else(|_| "\"\"".into());
+            let js = format!(
+                r#"(function(css){{
+                  let el = document.getElementById('__samarium_boost_css');
+                  if (!css) {{ if (el) el.remove(); return; }}
+                  if (!el) {{ el = document.createElement('style'); el.id = '__samarium_boost_css'; (document.head || document.documentElement).appendChild(el); }}
+                  el.textContent = css;
+                }})({c_json});"#
+            );
+            let _ = managed.webview.evaluate_script(&js);
+        }
+    }
+
+    /// #64 Auto-Dark Mode dynamic CSS inverter (preserves images & videos)
+    pub fn set_auto_dark_mode(&self, tab_id: u64, enabled: bool) {
+        if let Some(managed) = self.views.get(&tab_id) {
+            let css = if enabled {
+                "html { filter: invert(0.92) hue-rotate(180deg) !important; background: #111 !important; } img, video, picture, canvas, svg, iframe { filter: invert(1) hue-rotate(180deg) !important; }"
+            } else {
+                ""
+            };
+            let c_json = serde_json::to_string(css).unwrap_or_else(|_| "\"\"".into());
+            let js = format!(
+                r#"(function(css){{
+                  let el = document.getElementById('__samarium_autodark_css');
+                  if (!css) {{ if (el) el.remove(); return; }}
+                  if (!el) {{ el = document.createElement('style'); el.id = '__samarium_autodark_css'; (document.head || document.documentElement).appendChild(el); }}
+                  el.textContent = css;
+                }})({c_json});"#
+            );
+            let _ = managed.webview.evaluate_script(&js);
+        }
+    }
+
+    /// #62 Interactive Element Zapper (uBlock Picker Mode)
+    pub fn start_element_zapper(&self, tab_id: u64) {
+        if let Some(managed) = self.views.get(&tab_id) {
+            let js = r#"(function(){
+              if (window.__samariumZapperActive) return;
+              window.__samariumZapperActive = true;
+              let lastEl = null, prevOutline = '';
+              function cssPath(el) {
+                if (el.id) return '#' + CSS.escape(el.id);
+                let tag = (el.tagName || 'div').toLowerCase();
+                if (el.className && typeof el.className === 'string') {
+                  const cls = el.className.trim().split(/\s+/).filter(Boolean).slice(0,2).map(c => '.' + CSS.escape(c)).join('');
+                  if (cls) return tag + cls;
+                }
+                return tag;
+              }
+              function onMove(e) {
+                if (lastEl) lastEl.style.outline = prevOutline;
+                lastEl = e.target;
+                if (lastEl && lastEl.style) {
+                  prevOutline = lastEl.style.outline;
+                  lastEl.style.outline = '2px solid #ef4444';
+                }
+              }
+              function cleanup() {
+                window.__samariumZapperActive = false;
+                if (lastEl && lastEl.style) lastEl.style.outline = prevOutline;
+                document.removeEventListener('mousemove', onMove, true);
+                document.removeEventListener('click', onClick, true);
+                document.removeEventListener('keydown', onKey, true);
+              }
+              function onKey(e) { if (e.key === 'Escape') cleanup(); }
+              function onClick(e) {
+                e.preventDefault(); e.stopPropagation();
+                const el = e.target;
+                const sel = cssPath(el);
+                if (el && el.style) el.style.display = 'none';
+                cleanup();
+                if (window.ipc) window.ipc.postMessage(JSON.stringify({ type: 'element_zapped', domain: location.hostname || '', selector: sel }));
+              }
+              document.addEventListener('mousemove', onMove, true);
+              document.addEventListener('click', onClick, true);
+              document.addEventListener('keydown', onKey, true);
+            })();"#;
+            let _ = managed.webview.evaluate_script(js);
+        }
+    }
+
+    /// #244 Autofill Identity (Name, Email, Phone, Address)
+    pub fn autofill_identity(
+        &self,
+        tab_id: u64,
+        full_name: &str,
+        email: &str,
+        phone: &str,
+        address: &str,
+    ) {
+        if let Some(managed) = self.views.get(&tab_id) {
+            let payload = serde_json::json!({
+                "name": full_name,
+                "email": email,
+                "phone": phone,
+                "address": address
+            });
+            let p_json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
+            let js = format!(
+                r#"(function(d){{
+                  function fill(sel, val){{
+                    if (!val) return;
+                    const el = document.querySelector(sel);
+                    if (!el) return;
+                    const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+                    if (desc && desc.set) desc.set.call(el, val); else el.value = val;
+                    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                  }}
+                  fill('input[autocomplete="name"], input[name*="name" i]:not([name*="user" i])', d.name);
+                  fill('input[type="email"], input[autocomplete="email"], input[name*="email" i]', d.email);
+                  fill('input[type="tel"], input[autocomplete="tel"], input[name*="phone" i]', d.phone);
+                  fill('input[autocomplete="street-address"], input[name*="address" i]', d.address);
+                }})({p_json});"#
+            );
+            let _ = managed.webview.evaluate_script(&js);
+        }
+    }
+
     pub fn eval_js(&self, tab_id: u64, code: &str) {
         if let Some(managed) = self.views.get(&tab_id) {
             let _ = managed.webview.evaluate_script(code);
@@ -1356,6 +2057,16 @@ impl WebViewHost {
             let _ = managed
                 .webview
                 .evaluate_script("if (window.__samariumTogglePip) window.__samariumTogglePip();");
+        }
+    }
+
+    pub fn pip_action(&self, tab_id: u64, action: &str) {
+        if let Some(managed) = self.views.get(&tab_id) {
+            let act_json = serde_json::to_string(action).unwrap_or_else(|_| "\"\"".to_string());
+            let js = format!(
+                "if (window.__samariumPipAction) window.__samariumPipAction({act_json});"
+            );
+            let _ = managed.webview.evaluate_script(&js);
         }
     }
 
@@ -1424,6 +2135,23 @@ impl WebViewHost {
     pub fn scroll_page(&self, tab_id: u64, delta_y: i32) {
         if let Some(managed) = self.views.get(&tab_id) {
             let js = format!("window.scrollBy({{ top: {delta_y}, behavior: 'smooth' }});");
+            let _ = managed.webview.evaluate_script(&js);
+        }
+    }
+
+    pub fn scroll_to_y(&self, tab_id: u64, y: f32) {
+        if let Some(managed) = self.views.get(&tab_id) {
+            let y_i = y.max(0.0).round() as i32;
+            let js = format!("window.scrollTo(0, {y_i});");
+            let _ = managed.webview.evaluate_script(&js);
+        }
+    }
+
+    pub fn seek_video_to(&self, tab_id: u64, seconds: u64) {
+        if let Some(managed) = self.views.get(&tab_id) {
+            let js = format!(
+                "var v = document.querySelector('video'); if (v) {{ v.currentTime = {seconds}; v.play().catch(function(){{}}); }}"
+            );
             let _ = managed.webview.evaluate_script(&js);
         }
     }
