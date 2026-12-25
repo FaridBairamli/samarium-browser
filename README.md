@@ -4,13 +4,13 @@
 
 <br />
 
-[![Version](https://img.shields.io/badge/release-v2.1.0-0C0C0F?style=for-the-badge&logo=github&logoColor=white)](https://github.com/FaridBairamli/samarium-browser/releases/latest)
+[![Version](https://img.shields.io/badge/release-v2.1.1-0C0C0F?style=for-the-badge&logo=github&logoColor=white)](https://github.com/FaridBairamli/samarium-browser/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-100%25-B7410E?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Windows%2011%20%7C%20macOS%20%7C%20Linux-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/FaridBairamli/samarium-browser/releases)
 [![MCP](https://img.shields.io/badge/Universal%20MCP-22%20Tools-22C55E?style=for-the-badge)](#universal-mcp-integration)
 [![License](https://img.shields.io/badge/License-MIT-38BDF8?style=for-the-badge)](LICENSE)
 
-[**Download v2.1.0**](https://github.com/FaridBairamli/samarium-browser/releases/latest) &nbsp;•&nbsp; [Why Samarium?](#why-samarium) &nbsp;•&nbsp; [Complete Feature List](#complete-v200-feature-catalog-125-features) &nbsp;•&nbsp; [Architecture](#architecture) &nbsp;•&nbsp; [Universal MCP](#universal-mcp-integration) &nbsp;•&nbsp; [Headless CLI](#headless-cli-reader-mode) &nbsp;•&nbsp; [Build](#download--install)
+[**Download v2.1.1**](https://github.com/FaridBairamli/samarium-browser/releases/latest) &nbsp;•&nbsp; [Why Samarium?](#why-samarium) &nbsp;•&nbsp; [Complete Feature List](#complete-v200-feature-catalog-125-features) &nbsp;•&nbsp; [Architecture](#architecture) &nbsp;•&nbsp; [Universal MCP](#universal-mcp-integration) &nbsp;•&nbsp; [Headless CLI](#headless-cli-reader-mode) &nbsp;•&nbsp; [Build](#download--install)
 
 </div>
 
@@ -26,7 +26,7 @@ It combines a **spec-compliant pure-Rust web engine** (WHATWG `html5ever` HTML5 
 
 ## Why Samarium?
 
-| Capability | Typical Chromium Browser | Samarium Browser v2.1.0 |
+| Capability | Typical Chromium Browser | Samarium Browser v2.1.1 |
 | :--- | :--- | :--- |
 | **Rendering Engine** | Heavy bundled Chromium per profile | **Dual-Mode:** Spec-compliant Pure-Rust DX12 engine (`html5ever` + `cssparser` + `taffy` + `resvg`) or shared native WebView (`wry`) + optional `--features servo` |
 | **Memory & CPU Control** | Unbounded multi-process bloat | **Hard RAM & CPU limiters**, network bandwidth throttling, persistent disk cache, 30s eviction, and per-tab live RAM sparklines |
@@ -322,7 +322,7 @@ samarium.exe --fetch https://example.com --dump html
 ## Download & Install
 
 ### Prebuilt Windows Release (Recommended)
-1. Download **`Samarium-Setup-2.1.0.exe`** (Windows installer with Default Apps registration, no admin required) or **`Samarium-2.1.0-win64.zip`** (portable archive) from the [Releases page](https://github.com/FaridBairamli/samarium-browser/releases/latest).
+1. Download **`Samarium-Setup-2.1.1.exe`** (Windows installer with Default Apps registration, no admin required) or **`Samarium-2.1.1-win64.zip`** (portable archive) from the [Releases page](https://github.com/FaridBairamli/samarium-browser/releases/latest).
 2. Run the setup executable directly, or extract the zip and launch **`samarium.exe`** (portable) or run **`Install-Samarium.ps1`**.
 
 ### Build from Source

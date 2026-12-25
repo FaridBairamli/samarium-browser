@@ -46,6 +46,12 @@ mod native {
     pub const WS_EX_LAYERED: isize = 0x0008_0000;
     pub const LWA_ALPHA: u32 = 0x02;
     pub const WM_NCHITTEST: u32 = 0x0084;
+    pub const WM_NCMOUSEMOVE: u32 = 0x00A0;
+    pub const WM_NCLBUTTONDOWN: u32 = 0x00A1;
+    pub const WM_NCLBUTTONUP: u32 = 0x00A2;
+    pub const WM_MOUSEMOVE: u32 = 0x0200;
+    pub const WM_LBUTTONUP_MSG: u32 = 0x0202;
+    pub const WM_NCMOUSELEAVE: u32 = 0x02A2;
     pub const HTMAXBUTTON: isize = 9;
     pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
     pub const SWP_NOZORDER: u32 = 0x0004;
@@ -127,6 +133,8 @@ static MAX_BTN_L: AtomicI32 = AtomicI32::new(0);
 static MAX_BTN_T: AtomicI32 = AtomicI32::new(0);
 static MAX_BTN_R: AtomicI32 = AtomicI32::new(0);
 static MAX_BTN_B: AtomicI32 = AtomicI32::new(0);
+static MAX_BTN_PRESSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MAX_BTN_HOVERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static TRAY_RESTORE_REQUESTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -167,25 +175,53 @@ unsafe extern "system" fn snap_layout_wndproc(
     wparam: usize,
     lparam: isize,
 ) -> isize {
-    if msg == native::WM_NCHITTEST {
-        let sx = (lparam & 0xFFFF) as i16 as i32;
-        let sy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-        let mut pt = native::POINT { x: sx, y: sy };
-        if native::ScreenToClient(hwnd, &mut pt) != 0 {
-            let l = MAX_BTN_L.load(Ordering::Relaxed);
-            let t = MAX_BTN_T.load(Ordering::Relaxed);
-            let r = MAX_BTN_R.load(Ordering::Relaxed);
-            let b = MAX_BTN_B.load(Ordering::Relaxed);
-            if r > l && b > t && pt.x >= l && pt.x <= r && pt.y >= t && pt.y <= b {
-                return native::HTMAXBUTTON;
+    match msg {
+        native::WM_NCHITTEST => {
+            let sx = (lparam & 0xFFFF) as i16 as i32;
+            let sy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let mut pt = native::POINT { x: sx, y: sy };
+            if native::ScreenToClient(hwnd, &mut pt) != 0 {
+                let l = MAX_BTN_L.load(Ordering::Relaxed);
+                let t = MAX_BTN_T.load(Ordering::Relaxed);
+                let r = MAX_BTN_R.load(Ordering::Relaxed);
+                let b = MAX_BTN_B.load(Ordering::Relaxed);
+                if r > l && b > t && pt.x >= l && pt.x <= r && pt.y >= t && pt.y <= b {
+                    return native::HTMAXBUTTON;
+                }
             }
         }
-    } else if msg == native::WM_APP_TRAY {
-        if lparam == native::WM_LBUTTONUP || lparam == native::WM_LBUTTONDBLCLK {
-            TRAY_RESTORE_REQUESTED.store(true, Ordering::Relaxed);
-            native::ShowWindow(hwnd, native::SW_RESTORE);
-            native::SetForegroundWindow(hwnd);
+        native::WM_NCMOUSEMOVE => {
+            MAX_BTN_HOVERED.store(wparam as isize == native::HTMAXBUTTON, Ordering::Relaxed);
         }
+        native::WM_MOUSEMOVE | native::WM_NCMOUSELEAVE => {
+            MAX_BTN_HOVERED.store(false, Ordering::Relaxed);
+        }
+        native::WM_NCLBUTTONDOWN if wparam as isize == native::HTMAXBUTTON => {
+            MAX_BTN_PRESSED.store(true, Ordering::Relaxed);
+            MAX_BTN_HOVERED.store(true, Ordering::Relaxed);
+            return 0;
+        }
+        native::WM_NCLBUTTONUP if wparam as isize == native::HTMAXBUTTON => {
+            MAX_BTN_PRESSED.store(false, Ordering::Relaxed);
+            MAX_BTN_HOVERED.store(false, Ordering::Relaxed);
+            if native::IsZoomed(hwnd) != 0 {
+                native::ShowWindow(hwnd, native::SW_RESTORE);
+            } else {
+                native::ShowWindow(hwnd, native::SW_MAXIMIZE);
+            }
+            return 0;
+        }
+        native::WM_NCLBUTTONUP | native::WM_LBUTTONUP_MSG => {
+            MAX_BTN_PRESSED.store(false, Ordering::Relaxed);
+        }
+        native::WM_APP_TRAY => {
+            if lparam == native::WM_LBUTTONUP || lparam == native::WM_LBUTTONDBLCLK {
+                TRAY_RESTORE_REQUESTED.store(true, Ordering::Relaxed);
+                native::ShowWindow(hwnd, native::SW_RESTORE);
+                native::SetForegroundWindow(hwnd);
+            }
+        }
+        _ => {}
     }
     let prev = ORIG_WNDPROC.load(Ordering::Relaxed);
     if prev != 0 {
@@ -193,6 +229,20 @@ unsafe extern "system" fn snap_layout_wndproc(
     } else {
         0
     }
+}
+
+pub fn is_max_button_hovered() -> bool {
+    MAX_BTN_HOVERED.load(Ordering::Relaxed)
+}
+
+#[cfg(target_os = "windows")]
+pub fn is_window_maximized(hwnd: isize) -> bool {
+    unsafe { native::IsZoomed(hwnd) != 0 }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_window_maximized(_hwnd: isize) -> bool {
+    false
 }
 
 pub fn take_tray_restore_request() -> bool {

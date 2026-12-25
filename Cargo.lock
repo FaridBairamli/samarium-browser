@@ -545,7 +545,7 @@ dependencies = [
 
 [[package]]
 name = "browser-ai"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "log",
  "reqwest",
@@ -556,7 +556,7 @@ dependencies = [
 
 [[package]]
 name = "browser-app"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "base64 0.22.1",
  "browser-ai",
@@ -586,7 +586,7 @@ dependencies = [
 
 [[package]]
 name = "browser-plugins"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "directories",
  "serde",
@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "browser-storage"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -1329,7 +1329,7 @@ dependencies = [
 
 [[package]]
 name = "engine-css"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "cssparser 0.34.0",
  "engine-html",
@@ -1337,7 +1337,7 @@ dependencies = [
 
 [[package]]
 name = "engine-html"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "html5ever 0.29.1",
  "serde",
@@ -1345,7 +1345,7 @@ dependencies = [
 
 [[package]]
 name = "engine-js"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "boa_engine",
  "serde",
@@ -1353,7 +1353,7 @@ dependencies = [
 
 [[package]]
 name = "engine-layout"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "engine-css",
  "engine-html",
@@ -1362,7 +1362,7 @@ dependencies = [
 
 [[package]]
 name = "engine-net"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "adblock",
  "directories",
@@ -1376,7 +1376,7 @@ dependencies = [
 
 [[package]]
 name = "engine-render"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "base64 0.22.1",
  "cosmic-text",

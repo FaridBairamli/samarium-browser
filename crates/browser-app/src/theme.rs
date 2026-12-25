@@ -317,16 +317,26 @@ pub fn window_control_btn(
     kind: WinControlKind,
     p: Palette,
 ) -> egui::Response {
+    window_control_btn_ex(ui, kind, p, false)
+}
+
+pub fn window_control_btn_ex(
+    ui: &mut egui::Ui,
+    kind: WinControlKind,
+    p: Palette,
+    force_hover: bool,
+) -> egui::Response {
     let is_close = matches!(kind, WinControlKind::Close);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(36.0, 28.0), Sense::click());
-    if resp.hovered() {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(40.0, 34.0), Sense::click());
+    let hovered = resp.hovered() || force_hover;
+    if hovered {
         let bg = if is_close { p.danger } else { p.surface_hover };
         ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    let fg = if resp.hovered() && is_close {
+    let fg = if hovered && is_close {
         Color32::WHITE
-    } else if resp.hovered() {
+    } else if hovered {
         p.text
     } else {
         p.text_muted
@@ -351,7 +361,7 @@ pub fn window_control_btn(
             ui.painter()
                 .rect_stroke(back, CornerRadius::same(1), stroke, StrokeKind::Inside);
             ui.painter()
-                .rect_filled(front, CornerRadius::same(1), if resp.hovered() { p.surface_hover } else { p.shell_bg });
+                .rect_filled(front, CornerRadius::same(1), if hovered { p.surface_hover } else { p.shell_bg });
             ui.painter()
                 .rect_stroke(front, CornerRadius::same(1), stroke, StrokeKind::Inside);
         }

@@ -56,7 +56,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use theme::{
     apply_theme, domain_from_url, gemini_chip, icon_button, icon_button_enabled,
     install_windows_fonts, paint_clock_icon, paint_search_icon, pill_chip, site_badge, truncate,
-    window_control_btn, Palette, WinControlKind,
+    window_control_btn, window_control_btn_ex, Palette, WinControlKind,
 };
 use webview_host::{should_auto_webview, PersonaConfig, WebViewHost, WebViewIpcEvent, WebViewSlot};
 use win32_utils::{
@@ -4274,7 +4274,7 @@ if ($h -ne [IntPtr]::Zero) {{
                     } else {
                         0
                     };
-                    let right_toolbar_w = 114.0 // Windows controls + spacing
+                    let right_toolbar_w = 126.0 // Windows controls + spacing
                         + 12.0 // Divider 1 + padding
                         + 29.0 * 2.0 // Settings + Downloads
                         + 82.0 // Gemini AI chip + spacing
@@ -4730,13 +4730,21 @@ if ($h -ne [IntPtr]::Zero) {{
                             ctx.send_viewport_cmd(ViewportCommand::Close);
                         }
 
-                        let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                        let max_btn = window_control_btn(ui, WinControlKind::Maximize(is_max), p);
+                        let is_max = self
+                            .main_hwnd
+                            .map(win32_desktop::is_window_maximized)
+                            .unwrap_or_else(|| ctx.input(|i| i.viewport().maximized.unwrap_or(false)));
+                        let max_btn = window_control_btn_ex(
+                            ui,
+                            WinControlKind::Maximize(is_max),
+                            p,
+                            win32_desktop::is_max_button_hovered(),
+                        );
                         // #122 Feed exact Maximize button client pixel rect to WM_NCHITTEST Snap Layouts hook
                         let ppp = ctx.pixels_per_point();
                         win32_desktop::update_max_button_client_rect(
                             (max_btn.rect.min.x * ppp).round() as i32,
-                            (max_btn.rect.min.y * ppp).round() as i32,
+                            if is_max { 0 } else { (max_btn.rect.min.y * ppp).round() as i32 },
                             (max_btn.rect.max.x * ppp).round() as i32,
                             (max_btn.rect.max.y * ppp).round() as i32,
                         );
@@ -5272,13 +5280,21 @@ if ($h -ne [IntPtr]::Zero) {{
                             ctx.send_viewport_cmd(ViewportCommand::Close);
                         }
 
-                        let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                        let max_btn = window_control_btn(ui, WinControlKind::Maximize(is_max), p);
+                        let is_max = self
+                            .main_hwnd
+                            .map(win32_desktop::is_window_maximized)
+                            .unwrap_or_else(|| ctx.input(|i| i.viewport().maximized.unwrap_or(false)));
+                        let max_btn = window_control_btn_ex(
+                            ui,
+                            WinControlKind::Maximize(is_max),
+                            p,
+                            win32_desktop::is_max_button_hovered(),
+                        );
                         // #122 Feed exact Maximize button client pixel rect to WM_NCHITTEST Snap Layouts hook
                         let ppp = ctx.pixels_per_point();
                         win32_desktop::update_max_button_client_rect(
                             (max_btn.rect.min.x * ppp).round() as i32,
-                            (max_btn.rect.min.y * ppp).round() as i32,
+                            if is_max { 0 } else { (max_btn.rect.min.y * ppp).round() as i32 },
                             (max_btn.rect.max.x * ppp).round() as i32,
                             (max_btn.rect.max.y * ppp).round() as i32,
                         );
