@@ -198,7 +198,7 @@ pub struct Workspace {
 }
 
 fn default_workspace_icon() -> String {
-    "◆".to_string()
+    "●".to_string()
 }
 
 impl Workspace {
@@ -208,14 +208,14 @@ impl Workspace {
                 id: "personal".to_string(),
                 name: "Personal".to_string(),
                 color_rgb: [99, 102, 241],
-                icon: "◆".to_string(),
+                icon: "●".to_string(),
                 theme_override: None,
             },
             Self {
                 id: "work".to_string(),
                 name: "Work".to_string(),
                 color_rgb: [16, 185, 129],
-                icon: "⚡".to_string(),
+                icon: "★".to_string(),
                 theme_override: None,
             },
         ]
@@ -767,6 +767,10 @@ pub struct BrowserSettings {
     pub media_queue: Vec<MediaQueueItem>,
     #[serde(default)]
     pub mcp_require_approval: bool,
+    #[serde(default = "default_true")]
+    pub auto_ppi_scaling: bool,
+    #[serde(default = "default_zoom")]
+    pub ui_scale_percent: u32,
 }
 
 fn default_vault_lock_mins() -> u32 {
@@ -953,6 +957,8 @@ impl Default for BrowserSettings {
             ],
             media_queue: Vec::new(),
             mcp_require_approval: false,
+            auto_ppi_scaling: true,
+            ui_scale_percent: 100,
         }
     }
 }

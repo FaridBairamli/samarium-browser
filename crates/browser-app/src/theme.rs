@@ -45,16 +45,16 @@ impl Palette {
                 shell_bg: Color32::from_rgb(236, 240, 247),
                 sidebar_bg: Color32::from_rgb(243, 246, 251),
                 surface: Color32::from_rgb(255, 255, 255),
-                surface_hover: Color32::from_rgb(226, 232, 243),
-                surface_active: Color32::from_rgb(255, 255, 255),
-                border: Color32::from_rgb(212, 220, 234),
+                surface_hover: Color32::from_rgb(220, 228, 240),
+                surface_active: Color32::from_rgb(232, 237, 246),
+                border: Color32::from_rgb(203, 213, 225),
                 accent: Color32::from_rgb(79, 70, 229),
-                accent_soft: Color32::from_rgba_unmultiplied(79, 70, 229, 26),
+                accent_soft: Color32::from_rgba_unmultiplied(79, 70, 229, 28),
                 private_accent: Color32::from_rgb(147, 51, 234),
                 text: Color32::from_rgb(15, 23, 42),
-                text_muted: Color32::from_rgb(100, 116, 139),
-                danger: Color32::from_rgb(232, 17, 35),
-                success: Color32::from_rgb(16, 185, 129),
+                text_muted: Color32::from_rgb(71, 85, 105),
+                danger: Color32::from_rgb(220, 38, 38),
+                success: Color32::from_rgb(5, 150, 105),
                 viewport_bg: Color32::from_rgb(255, 255, 255),
             },
             ThemePreset::Nord => Self {
@@ -201,8 +201,15 @@ pub fn apply_theme(ctx: &egui::Context, preset: ThemePreset) {
         Color32::WHITE
     };
     visuals.selection.stroke = Stroke::new(1.0_f32, sel_fg);
+    visuals.hyperlink_color = if preset.is_dark() {
+        Color32::from_rgb(96, 165, 250)
+    } else {
+        Color32::from_rgb(37, 99, 235)
+    };
+    visuals.text_cursor.stroke = Stroke::new(1.5_f32, p.accent);
     visuals.widgets.noninteractive.bg_fill = p.surface;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text);
     visuals.widgets.inactive.bg_fill = p.sidebar_bg;
     visuals.widgets.inactive.weak_bg_fill = p.sidebar_bg;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border);
@@ -363,32 +370,53 @@ pub fn window_control_btn(
     resp
 }
 
-pub fn pill_chip(ui: &mut egui::Ui, label: &str, p: Palette, primary: bool) -> egui::Response {
-    let fg = if primary {
-        if p.accent.r() > 200 && p.accent.g() > 200 && p.accent.b() > 200 {
-            Color32::from_rgb(9, 9, 11)
-        } else {
-            Color32::WHITE
-        }
+fn contrast_fg_for(bg: Color32) -> Color32 {
+    let luma = 0.299 * bg.r() as f32 + 0.587 * bg.g() as f32 + 0.114 * bg.b() as f32;
+    if luma > 150.0 {
+        Color32::from_rgb(12, 12, 15)
     } else {
-        p.text
-    };
-    let galley = ui
+        Color32::WHITE
+    }
+}
+
+fn hovered_accent_bg(accent: Color32) -> Color32 {
+    let luma = 0.299 * accent.r() as f32 + 0.587 * accent.g() as f32 + 0.114 * accent.b() as f32;
+    if luma > 150.0 {
+        Color32::from_rgb(
+            accent.r().saturating_sub(24),
+            accent.g().saturating_sub(24),
+            accent.b().saturating_sub(24),
+        )
+    } else {
+        Color32::from_rgb(
+            accent.r().saturating_add(18),
+            accent.g().saturating_add(18),
+            accent.b().saturating_add(18),
+        )
+    }
+}
+
+pub fn pill_chip(ui: &mut egui::Ui, label: &str, p: Palette, primary: bool) -> egui::Response {
+    let measure = ui
         .painter()
-        .layout_no_wrap(label.to_string(), FontId::proportional(11.5), fg);
-    let desired = Vec2::new(galley.size().x + 14.0, 22.0);
+        .layout_no_wrap(label.to_string(), FontId::proportional(11.5), p.text);
+    let desired = Vec2::new(measure.size().x + 14.0, 22.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     let bg = if primary {
         if resp.hovered() {
-            Color32::from_rgb(220, 220, 226)
+            hovered_accent_bg(p.accent)
         } else {
             p.accent
         }
     } else if resp.hovered() {
         p.surface_hover
     } else {
-        Color32::from_rgb(26, 26, 31)
+        p.surface_active
     };
+    let fg = if primary { contrast_fg_for(bg) } else { p.text };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(11.5), fg);
     ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
     if !primary {
         ui.painter().rect_stroke(
@@ -404,7 +432,7 @@ pub fn pill_chip(ui: &mut egui::Ui, label: &str, p: Palette, primary: bool) -> e
             rect.center().y - galley.size().y * 0.5,
         ),
         galley,
-        Color32::WHITE,
+        fg,
     );
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -436,31 +464,26 @@ pub fn paint_clock_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
 
 /// Crisp pure-vector 4-point sparkle + "Gemini" chip (zero missing-glyph boxes).
 pub fn gemini_chip(ui: &mut egui::Ui, p: Palette, active: bool) -> egui::Response {
-    let fg = if active {
-        if p.accent.r() > 200 && p.accent.g() > 200 && p.accent.b() > 200 {
-            Color32::from_rgb(9, 9, 11)
-        } else {
-            Color32::WHITE
-        }
-    } else {
-        p.text
-    };
-    let galley = ui
+    let measure = ui
         .painter()
-        .layout_no_wrap("Gemini".to_string(), FontId::proportional(11.5), fg);
-    let desired = Vec2::new(galley.size().x + 26.0, 22.0);
+        .layout_no_wrap("Gemini".to_string(), FontId::proportional(11.5), p.text);
+    let desired = Vec2::new(measure.size().x + 26.0, 22.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     let bg = if active {
         if resp.hovered() {
-            Color32::from_rgb(220, 220, 226)
+            hovered_accent_bg(p.accent)
         } else {
             p.accent
         }
     } else if resp.hovered() {
         p.surface_hover
     } else {
-        Color32::from_rgb(26, 26, 31)
+        p.surface_active
     };
+    let fg = if active { contrast_fg_for(bg) } else { p.text };
+    let galley = ui
+        .painter()
+        .layout_no_wrap("Gemini".to_string(), FontId::proportional(11.5), fg);
     ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
     if !active {
         ui.painter().rect_stroke(
@@ -489,7 +512,7 @@ pub fn gemini_chip(ui: &mut egui::Ui, p: Palette, active: bool) -> egui::Respons
     ui.painter().galley(
         Pos2::new(rect.min.x + 19.0, rect.center().y - galley.size().y * 0.5),
         galley,
-        Color32::WHITE,
+        fg,
     );
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -511,13 +534,18 @@ pub fn site_badge(url: &str, title: &str, is_private: bool, default_accent: Colo
     if url.starts_with("samarium://") {
         let _ = default_accent;
         return match url {
-            "samarium://settings" => ("⚙".to_string(), Color32::from_rgb(99, 102, 241)),
+            "samarium://settings" | "samarium://settings/search" => {
+                ("⚙".to_string(), Color32::from_rgb(99, 102, 241))
+            }
             "samarium://tasks" => ("T".to_string(), Color32::from_rgb(16, 185, 129)),
             "samarium://plugins" => ("P".to_string(), Color32::from_rgb(245, 158, 11)),
             "samarium://history" => ("🕒".to_string(), Color32::from_rgb(14, 165, 233)),
             "samarium://bookmarks" => ("★".to_string(), Color32::from_rgb(168, 85, 247)),
             "samarium://downloads" => ("↓".to_string(), Color32::from_rgb(6, 182, 212)),
-            _ => ("A".to_string(), Color32::from_rgb(71, 85, 105)),
+            "samarium://privacy" => ("●".to_string(), Color32::from_rgb(16, 185, 129)),
+            "samarium://themes" => ("★".to_string(), Color32::from_rgb(236, 72, 153)),
+            "samarium://feeds" => ("R".to_string(), Color32::from_rgb(249, 115, 22)),
+            _ => ("S".to_string(), Color32::from_rgb(71, 85, 105)),
         };
     }
     let host = domain_from_url(url);

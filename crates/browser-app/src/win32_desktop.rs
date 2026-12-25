@@ -68,8 +68,18 @@ mod native {
     pub const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as isize;
     pub const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
     pub const IDI_APPLICATION: *const u16 = 32512 as *const u16;
+    pub const HORZSIZE: i32 = 4;
+    pub const HORZRES: i32 = 8;
+    pub const DESKTOPHORZRES: i32 = 118;
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        pub fn GetDeviceCaps(hdc: isize, index: i32) -> i32;
+    }
 
     extern "system" {
+        pub fn GetDC(hwnd: isize) -> isize;
+        pub fn ReleaseDC(hwnd: isize, hdc: isize) -> i32;
         pub fn GetWindowRect(hwnd: isize, lp_rect: *mut RECT) -> i32;
         pub fn IsZoomed(hwnd: isize) -> i32;
         pub fn MonitorFromPoint(pt: POINT, dw_flags: u32) -> isize;
@@ -389,6 +399,76 @@ pub fn get_window_dpi(_hwnd: isize) -> u32 {
     96
 }
 
+/// Measure physical screen Pixels-Per-Inch (PPI) from Win32 GDI display metrics.
+#[cfg(target_os = "windows")]
+pub fn get_physical_monitor_ppi(hwnd: isize) -> Option<f32> {
+    unsafe {
+        let hdc = native::GetDC(hwnd);
+        if hdc == 0 {
+            return None;
+        }
+        let mm_w = native::GetDeviceCaps(hdc, native::HORZSIZE);
+        let desk_px_w = native::GetDeviceCaps(hdc, native::DESKTOPHORZRES);
+        let horz_px_w = native::GetDeviceCaps(hdc, native::HORZRES);
+        native::ReleaseDC(hwnd, hdc);
+
+        let px_w = if desk_px_w > 0 { desk_px_w } else { horz_px_w };
+        if mm_w <= 80 || px_w <= 320 {
+            return None;
+        }
+        let inches_w = mm_w as f32 / 25.4;
+        let ppi = px_w as f32 / inches_w;
+        if (72.0..=360.0).contains(&ppi) {
+            Some(ppi)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn get_physical_monitor_ppi(_hwnd: isize) -> Option<f32> {
+    None
+}
+
+/// Pure helper that converts physical PPI + OS logical DPI + user preference into an egui `zoom_factor`.
+pub fn calc_dynamic_ui_zoom(
+    physical_ppi: Option<f32>,
+    os_dpi: u32,
+    native_ppp: f32,
+    auto_ppi: bool,
+    user_percent: u32,
+) -> (f32, f32) {
+    let effective_os_dpi = (96.0 * native_ppp.max(0.5)).max(os_dpi.max(96) as f32);
+    let detected_ppi = physical_ppi.unwrap_or(effective_os_dpi);
+    let auto_factor = if auto_ppi {
+        if let Some(ppi) = physical_ppi {
+            (ppi / effective_os_dpi).clamp(1.10, 1.38) * 0.85
+        } else {
+            1.12 * 0.85
+        }
+    } else {
+        1.0
+    };
+    let user_mult = user_percent.clamp(80, 150) as f32 / 100.0;
+    let zoom = (auto_factor * user_mult).clamp(0.80, 1.65);
+    // Round to 0.02 steps so egui glyph atlas never thrashes on tiny float jitter
+    let snapped = (zoom * 50.0).round() / 50.0;
+    (snapped, detected_ppi)
+}
+
+/// Compute live `egui::Context::set_zoom_factor` value for the current monitor's physical PPI & DPI.
+pub fn compute_dynamic_ui_scale(
+    hwnd: isize,
+    native_ppp: f32,
+    auto_ppi: bool,
+    user_percent: u32,
+) -> (f32, f32) {
+    let os_dpi = get_window_dpi(hwnd);
+    let ppi = get_physical_monitor_ppi(hwnd);
+    calc_dynamic_ui_zoom(ppi, os_dpi, native_ppp, auto_ppi, user_percent)
+}
+
 /// #131 Parse a dropped `.url` Windows shortcut file or convert a local path into a `file:///` URL.
 pub fn resolve_dropped_path_to_url(path: &Path) -> Option<String> {
     if path
@@ -516,5 +596,21 @@ mod tests {
             Some("https://rust-lang.org/")
         );
         let _ = std::fs::remove_file(tmp_url);
+    }
+
+    #[test]
+    fn computes_dynamic_ppi_ui_scale() {
+        // 15.6" 1080p laptop (~141 PPI) at 100% OS scale maps to calibrated 1.18x ideal default
+        let (z_laptop, ppi) = calc_dynamic_ui_zoom(Some(141.0), 96, 1.0, true, 100);
+        assert!((ppi - 141.0).abs() < 0.1);
+        assert!(z_laptop >= 1.14 && z_laptop <= 1.22);
+
+        // 24" 1080p desktop (~92 PPI) at 100% OS scale maps to calibrated ~0.94x default
+        let (z_desk, _) = calc_dynamic_ui_zoom(Some(92.0), 96, 1.0, true, 100);
+        assert!(z_desk >= 0.90 && z_desk <= 0.98);
+
+        // Manual override when auto_ppi = false respects exact user multiplier
+        let (z_manual, _) = calc_dynamic_ui_zoom(Some(141.0), 96, 1.0, false, 120);
+        assert!((z_manual - 1.20).abs() < 0.03);
     }
 }

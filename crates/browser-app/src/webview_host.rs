@@ -1484,19 +1484,23 @@ impl WebViewHost {
 
     /// Ensure all requested WebView2 slots (1..=4 split panes + optional sidebar web panel)
     /// are created, positioned, and visible simultaneously, while hiding all other views.
+    /// Returns `(errors, views_changed)` where `views_changed` is true if any child HWND was
+    /// created, shown, hidden, or resized (requiring Win32 `SetWindowRgn` clip re-application).
     pub fn sync_visible_views(
         &mut self,
         slots: &[WebViewSlot<'_>],
         frame: &eframe::Frame,
-    ) -> Vec<(u64, String)> {
+    ) -> (Vec<(u64, String)>, bool) {
         let now = Instant::now();
         let wanted_ids: std::collections::HashSet<u64> = slots.iter().map(|s| s.tab_id).collect();
         let max_live = slots.len().max(2);
+        let mut views_changed = false;
 
         for (&id, managed) in &mut self.views {
             if !wanted_ids.contains(&id) && managed.visible {
                 let _ = managed.webview.set_visible(false);
                 managed.visible = false;
+                views_changed = true;
             }
         }
 
@@ -1544,10 +1548,12 @@ impl WebViewHost {
                 if bounds_changed {
                     let _ = managed.webview.set_bounds(wry_rect);
                     managed.last_bounds = Some(viewport_rect);
+                    views_changed = true;
                 }
                 if !managed.visible {
                     let _ = managed.webview.set_visible(true);
                     managed.visible = true;
+                    views_changed = true;
                 }
                 continue;
             }
@@ -1560,6 +1566,7 @@ impl WebViewHost {
                     .min_by_key(|(_, m)| m.last_active)
                 {
                     self.views.remove(&oldest_id);
+                    views_changed = true;
                 } else {
                     break;
                 }
@@ -1568,11 +1575,12 @@ impl WebViewHost {
             match self.create_webview(tab_id, url, viewport_rect, zoom_percent, container_opt.as_deref(), frame) {
                 Ok(managed) => {
                     self.views.insert(tab_id, managed);
+                    views_changed = true;
                 }
                 Err(e) => errors.push((tab_id, e)),
             }
         }
-        errors
+        (errors, views_changed)
     }
 
     fn create_webview(

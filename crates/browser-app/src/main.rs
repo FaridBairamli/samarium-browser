@@ -480,8 +480,8 @@ impl SettingsTab {
         match self {
             SettingsTab::General => "⚙",
             SettingsTab::Appearance => "★",
-            SettingsTab::Privacy => "🔒",
-            SettingsTab::Performance => "⚡",
+            SettingsTab::Privacy => "●",
+            SettingsTab::Performance => "»",
             SettingsTab::AiMcp => "●",
             SettingsTab::SyncProfiles => "👤",
             SettingsTab::ShortcutsAbout => "ℹ",
@@ -531,6 +531,7 @@ struct SamariumApp {
     main_hwnd: Option<isize>,
     sidebar_anim_w: f32,
     last_wv_clip_px: i32,
+    force_reclip_until: Option<Instant>,
     webview_host: WebViewHost,
     ipc_rx: Receiver<WebViewIpcEvent>,
     closed_tabs: Vec<SavedTab>,
@@ -607,6 +608,8 @@ struct SamariumApp {
     quick_search_query: String,
     last_quick_search_trigger: Option<Instant>,
     last_window_dpi: u32,
+    last_applied_ui_zoom: f32,
+    detected_screen_ppi: f32,
     last_theme_poll: Instant,
     history_group_mode: storage_tools::HistoryGroupMode,
     history_paused_until: Option<Instant>,
@@ -802,6 +805,7 @@ impl SamariumApp {
             main_hwnd: None,
             sidebar_anim_w: 52.0,
             last_wv_clip_px: 0,
+            force_reclip_until: None,
             webview_host,
             ipc_rx,
             closed_tabs: Vec::new(),
@@ -852,7 +856,7 @@ impl SamariumApp {
             new_hib_exclude_input: String::new(),
             new_route_domain_input: String::new(),
             new_route_ws_id: "work".to_string(),
-            new_workspace_icon: "◆".to_string(),
+            new_workspace_icon: "●".to_string(),
             is_detached_window: cli_detached,
             show_sessions_modal: false,
             new_session_name: String::new(),
@@ -878,6 +882,8 @@ impl SamariumApp {
             quick_search_query: String::new(),
             last_quick_search_trigger: None,
             last_window_dpi: 96,
+            last_applied_ui_zoom: 1.0,
+            detected_screen_ppi: 96.0,
             last_theme_poll: Instant::now(),
             history_group_mode: storage_tools::HistoryGroupMode::Timeline,
             history_paused_until: None,
@@ -970,6 +976,15 @@ impl SamariumApp {
         if let Some(session) = restored {
             if !session.workspaces.is_empty() {
                 self.workspaces = session.workspaces;
+                // Auto-migrate legacy missing-glyph workspace icons to Segoe-safe glyphs
+                for ws in &mut self.workspaces {
+                    match ws.icon.as_str() {
+                        "◆" | "" => ws.icon = "●".to_string(),
+                        "⚡" => ws.icon = "★".to_string(),
+                        "🔒" => ws.icon = "•".to_string(),
+                        _ => {}
+                    }
+                }
                 self.active_workspace_id = session.active_workspace_id;
             }
             if !session.tabs.is_empty() {
@@ -1446,10 +1461,21 @@ impl SamariumApp {
         self.update_mcp_snapshot();
     }
 
+    fn invalidate_webview_clip(&mut self, duration_ms: u64) {
+        self.last_wv_clip_px = -1;
+        self.last_wv_clip_right_px = -1;
+        let deadline = Instant::now() + std::time::Duration::from_millis(duration_ms);
+        self.force_reclip_until = Some(match self.force_reclip_until {
+            Some(prev) => prev.max(deadline),
+            None => deadline,
+        });
+    }
+
     fn select_tab(&mut self, idx: usize, ctx: &egui::Context) {
         if idx >= self.tabs.len() {
             return;
         }
+        self.invalidate_webview_clip(900);
         self.show_suggestions = false;
         self.selected_suggestion = None;
         self.inline_autocomplete = None;
@@ -1473,6 +1499,7 @@ impl SamariumApp {
     }
 
     fn close_tab(&mut self, idx: usize) {
+        self.invalidate_webview_clip(900);
         self.split_tabs.retain(|&st| st != idx);
         for st in &mut self.split_tabs {
             if idx < *st {
@@ -1868,11 +1895,11 @@ impl SamariumApp {
             self.tabs[idx].reader_mode = false;
             self.tabs[idx].title = domain_from_url(&url);
             self.webview_host.navigate(tid, &url);
-            self.show_toast("Switched tab to ⚡ WebView2 Mode");
+            self.show_toast("Switched tab to WebView2 Mode");
         } else {
             self.webview_host.close_tab(tid);
             self.start_fetch(idx, url, ctx);
-            self.show_toast("Switched tab to 🦀 Custom Rust Engine");
+            self.show_toast("Switched tab to Pure-Rust Engine");
         }
     }
 
@@ -3394,6 +3421,15 @@ if ($h -ne [IntPtr]::Zero) {{
             self.selected_tabs.clear();
             if !session.workspaces.is_empty() {
                 self.workspaces = session.workspaces;
+                // Auto-migrate legacy missing-glyph workspace icons to Segoe-safe glyphs
+                for ws in &mut self.workspaces {
+                    match ws.icon.as_str() {
+                        "◆" | "" => ws.icon = "●".to_string(),
+                        "⚡" => ws.icon = "★".to_string(),
+                        "🔒" => ws.icon = "•".to_string(),
+                        _ => {}
+                    }
+                }
                 self.active_workspace_id = session.active_workspace_id;
             }
         }
@@ -4339,9 +4375,9 @@ if ($h -ne [IntPtr]::Zero) {{
                                 let lock_str = if active_url.starts_with("samarium://") {
                                     "Samarium".to_string()
                                 } else if active_blocked > 0 {
-                                    format!("🛡 {active_blocked}")
+                                    format!("● {active_blocked}")
                                 } else {
-                                    "🔒".to_string()
+                                    "HTTPS".to_string()
                                 };
                                 let lock_col = if active_url.starts_with("samarium://") {
                                     p.accent
@@ -4378,7 +4414,13 @@ if ($h -ne [IntPtr]::Zero) {{
                                         })
                                     }).is_some()
                                 };
-                                let lock_reserve = if active_url.starts_with("samarium://") { 68.0 } else if active_blocked > 0 { 44.0 } else { 24.0 };
+                                let lock_reserve = if active_url.starts_with("samarium://") {
+                                    68.0
+                                } else if active_blocked > 0 {
+                                    44.0
+                                } else {
+                                    48.0
+                                };
                                 let has_redirects = self.tabs[self.active_tab].redirect_chain.len() > 1;
                                 let right_chips_w = (if self.mcp_handle.running { 62.0 } else { 0.0 })
                                     + (if active_wv2 { 72.0 } else { 44.0 })
@@ -4405,6 +4447,7 @@ if ($h -ne [IntPtr]::Zero) {{
                                     let (pre, host, suf) =
                                         nav_tools::split_url_for_highlight(&self.address_input);
                                     let font = FontId::proportional(13.0);
+                                    let url_painter = ui.painter().with_clip_rect(resp.rect);
                                     let mut cur_x = resp.rect.min.x + 2.0;
                                     let cy = resp.rect.center().y;
                                     let max_x = resp.rect.max.x - 2.0;
@@ -4416,9 +4459,9 @@ if ($h -ne [IntPtr]::Zero) {{
                                         if seg.is_empty() || cur_x >= max_x {
                                             continue;
                                         }
-                                        let g = ui.painter().layout_no_wrap(seg, font.clone(), col);
+                                        let g = url_painter.layout_no_wrap(seg, font.clone(), col);
                                         let w = g.size().x;
-                                        ui.painter().galley(
+                                        url_painter.galley(
                                             Pos2::new(cur_x, cy - g.size().y * 0.5),
                                             g,
                                             col,
@@ -4550,7 +4593,7 @@ if ($h -ne [IntPtr]::Zero) {{
                                     if redir_len > 1 {
                                         let redir_resp = pill_chip(
                                             ui,
-                                            &format!("↪{redir_len}"),
+                                            &format!("->{redir_len}"),
                                             p,
                                             self.show_redirect_popover,
                                         );
@@ -4614,7 +4657,7 @@ if ($h -ne [IntPtr]::Zero) {{
                                     // Load speed / RAM badge (e.g. 14ms)
                                     if let Some(ms) = active_ms {
                                         Frame::new()
-                                            .fill(Color32::from_rgb(24, 24, 28))
+                                            .fill(p.surface_active)
                                             .stroke(Stroke::new(1.0_f32, p.border))
                                             .corner_radius(CornerRadius::same(5))
                                             .inner_margin(Margin::symmetric(5, 2))
@@ -5065,9 +5108,9 @@ if ($h -ne [IntPtr]::Zero) {{
                 ui.horizontal_centered(|ui| {
                     let brand_color = if active_private { p.private_accent } else { p.accent };
                     let brand_text = if active_private {
-                        "◆  Samarium  •  Private"
+                        "●  Samarium  •  Private"
                     } else {
-                        "◆  Samarium"
+                        "●  Samarium"
                     };
                     Frame::new()
                         .fill(Color32::from_rgba_unmultiplied(
@@ -5084,7 +5127,7 @@ if ($h -ne [IntPtr]::Zero) {{
 
                     if self.settings.tab_position == TabPosition::Left {
                         ui.add_space(4.0);
-                        let icon = if self.settings.sidebar_auto_collapse { "◧" } else { "☰" };
+                        let icon = if self.settings.sidebar_auto_collapse { "[|]" } else { "=" };
                         let tip = if self.settings.sidebar_auto_collapse {
                             "Sidebar: Compact Auto-Expand (click to lock open)"
                         } else {
@@ -5146,7 +5189,7 @@ if ($h -ne [IntPtr]::Zero) {{
                     if let Some(ms) = self.tabs.get(self.active_tab).and_then(|t| t.last_load_ms) {
                         ui.add_space(6.0);
                         ui.label(
-                            RichText::new(format!("⚡ {ms}ms"))
+                            RichText::new(format!("{ms}ms"))
                                 .size(11.0)
                                 .color(p.text_muted),
                         )
@@ -5325,9 +5368,9 @@ if ($h -ne [IntPtr]::Zero) {{
                             ui.set_width(pill_width);
                             ui.horizontal_centered(|ui| {
                                 let shield_label = if active_url.starts_with("samarium://") {
-                                    "◆"
+                                    "●"
                                 } else if active_url.starts_with("https://") {
-                                    "🔒"
+                                    "SSL"
                                 } else {
                                     "○"
                                 };
@@ -5443,16 +5486,16 @@ if ($h -ne [IntPtr]::Zero) {{
 
                                 // Reader Mode toggle inside URL pill
                                 if !active_url.starts_with("samarium://") {
-                                    if icon_button(ui, "📖", 13.0, p, active_reader, "Toggle Reader Mode (Alt+R)").clicked() {
+                                    if icon_button(ui, "R", 12.5, p, active_reader, "Toggle Reader Mode (Alt+R)").clicked() {
                                         self.tabs[self.active_tab].reader_mode = !active_reader;
                                     }
                                 }
 
                                 if self.settings.adblock_enabled && !active_url.starts_with("samarium://") {
                                     let shield_txt = if active_blocked > 0 {
-                                        format!("🛡 {active_blocked}")
+                                        format!("● {active_blocked}")
                                     } else {
-                                        "🛡".to_string()
+                                        "Shield".to_string()
                                     };
                                     if ui
                                         .add(
@@ -5495,7 +5538,7 @@ if ($h -ne [IntPtr]::Zero) {{
                     ui.add_space(4.0);
 
                     // Dual-Mode Engine Toggle (Rust Engine <-> WebView2)
-                    let mode_label = if active_wv2 { "⚡ WebView2" } else { "🦀 Rust" };
+                    let mode_label = if active_wv2 { "WebView2" } else { "Rust" };
                     if pill_chip(ui, mode_label, p, active_wv2)
                         .on_hover_text("Switch active tab between Custom Rust Engine and WebView2 (for YouTube/SPAs)")
                         .clicked()
@@ -5504,11 +5547,11 @@ if ($h -ne [IntPtr]::Zero) {{
                     }
 
                     // Split-Screen
-                    if icon_button(ui, "◫", 14.0, p, !self.split_tabs.is_empty(), "Split-Screen (Ctrl+\\)").clicked() {
+                    if icon_button(ui, "||", 13.0, p, !self.split_tabs.is_empty(), "Split-Screen (Ctrl+\\)").clicked() {
                         self.toggle_split_screen(ctx);
                     }
                     // Screenshot
-                    if icon_button(ui, "📷", 13.5, p, false, "Screenshot Window (Ctrl+Shift+S)").clicked() {
+                    if icon_button(ui, "Shot", 11.5, p, false, "Screenshot Window (Ctrl+Shift+S)").clicked() {
                         self.take_screenshot(ctx);
                     }
                     // DevTools
@@ -5517,7 +5560,7 @@ if ($h -ne [IntPtr]::Zero) {{
                     }
                     // Gemini AI / Productivity Drawer
                     let gemini_active = self.right_panel.open && self.right_panel.active_tab == RightPanelTab::Gemini;
-                    if pill_chip(ui, "◆ Gemini", p, gemini_active)
+                    if pill_chip(ui, "★ Gemini", p, gemini_active)
                         .on_hover_text("Toggle Gemini AI, Notes & Vault Sidebar")
                         .clicked()
                     {
@@ -5529,7 +5572,7 @@ if ($h -ne [IntPtr]::Zero) {{
                         }
                     }
                     // Private Tab
-                    if icon_button(ui, "🕵", 13.5, p, false, "New Private Tab (Ctrl+Shift+N)").clicked() {
+                    if icon_button(ui, "Priv", 11.5, p, false, "New Private Tab (Ctrl+Shift+N)").clicked() {
                         self.open_new_tab("samarium://newtab".to_string(), true, ctx);
                     }
                     // Theme cycler
@@ -6056,7 +6099,7 @@ if ($h -ne [IntPtr]::Zero) {{
                         let bar_col = if tab.is_private {
                             p.private_accent
                         } else if active {
-                            Color32::WHITE
+                            p.accent
                         } else {
                             p.success
                         };
@@ -6162,7 +6205,7 @@ if ($h -ne [IntPtr]::Zero) {{
                         if mute_hovered {
                             ui.painter().rect_filled(mute_rect, CornerRadius::same(5), p.border);
                         }
-                        let audio_glyph = if tab.muted { "🔇" } else { "🔊" };
+                        let audio_glyph = if tab.muted { "M" } else { "♪" };
                         ui.painter().text(
                             mute_rect.center(),
                             egui::Align2::CENTER_CENTER,
@@ -6196,7 +6239,11 @@ if ($h -ne [IntPtr]::Zero) {{
 
                     if row_resp.hovered() {
                         ctx.set_cursor_icon(CursorIcon::PointingHand);
-                        if anim_t > 0.85 && self.dragging_tab.is_none() {
+                        if anim_t > 0.85
+                            && self.dragging_tab.is_none()
+                            && !close_hovered
+                            && !mute_hovered
+                        {
                             hovered_tab_preview = Some((idx, tile_rect.max.y));
                         }
                     }
@@ -6549,7 +6596,7 @@ if ($h -ne [IntPtr]::Zero) {{
 
             if self.adding_workspace {
                 ws_ui.horizontal(|ui| {
-                    let icons = ["◆", "⚡", "★", "⚙", "🔒", "●", "▲", "♥"];
+                    let icons = ["●", "★", "▲", "♥", "⚙", "♪", "+", "»"];
                     if pill_chip(ui, &self.new_workspace_icon, p, false).clicked() {
                         let cur = icons
                             .iter()
@@ -7063,7 +7110,7 @@ if ($h -ne [IntPtr]::Zero) {{
                             if icon_button(ui, "×", 11.5, p, false, "Close Pane").clicked() {
                                 *close_out = Some(pane_idx);
                             }
-                            if icon_button(ui, "⇄", 12.0, p, false, "Swap with Primary").clicked() {
+                            if icon_button(ui, "<>", 11.5, p, false, "Swap with Primary").clicked() {
                                 *focus_out = Some(pane_idx);
                             }
                             for (cnt, lbl) in [(4usize, "2x2"), (3usize, "3P"), (2usize, "2P")] {
@@ -7476,7 +7523,7 @@ if ($h -ne [IntPtr]::Zero) {{
                     }
                     ui.centered_and_justified(|ui| {
                         ui.label(
-                            RichText::new(format!("⚡ WebView2 active: {}", domain_from_url(&url)))
+                            RichText::new(format!("WebView2 active: {}", domain_from_url(&url)))
                                 .size(13.0)
                                 .color(p.text_muted),
                         );
@@ -7500,7 +7547,7 @@ if ($h -ne [IntPtr]::Zero) {{
                         ui.centered_and_justified(|ui| {
                             ui.vertical_centered(|ui| {
                                 ui.add_space(120.0);
-                                ui.label(RichText::new("💤  Tab Hibernated").size(18.0).strong().color(p.text));
+                                ui.label(RichText::new("Tab Hibernated").size(18.0).strong().color(p.text));
                                 ui.label(RichText::new("Memory freed while inactive.").size(13.0).color(p.text_muted));
                                 ui.add_space(12.0);
                                 if pill_chip(ui, "Wake Tab", p, true).clicked() {
@@ -7643,7 +7690,7 @@ if ($h -ne [IntPtr]::Zero) {{
         let mut open = self.show_site_popover;
         let mut reload_needed = false;
 
-        egui::Window::new(format!("🛡  {domain}"))
+        egui::Window::new(format!("Shield • {domain}"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -9561,23 +9608,31 @@ if ($h -ne [IntPtr]::Zero) {{
             let mut reopen_now = false;
             let mut dismiss = false;
             egui::TopBottomPanel::top("crash_recovery_banner")
-                .exact_height(32.0)
+                .exact_height(38.0)
                 .frame(
                     Frame::new()
                         .fill(p.surface)
-                        .stroke(Stroke::new(1.0_f32, p.accent))
-                        .inner_margin(Margin::symmetric(14, 4)),
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .inner_margin(Margin::symmetric(14, 6)),
                 )
                 .show(ctx, |ui| {
                     ui.horizontal_centered(|ui| {
+                        ui.label(
+                            RichText::new("●")
+                                .size(10.0)
+                                .color(p.accent),
+                        );
+                        ui.add_space(4.0);
                         ui.label(
                             RichText::new("Samarium didn't shut down cleanly last time.")
                                 .size(12.0)
                                 .color(p.text),
                         );
+                        ui.add_space(10.0);
                         if pill_chip(ui, "Reopen Last Session", p, true).clicked() {
                             reopen_now = true;
                         }
+                        ui.add_space(4.0);
                         if pill_chip(ui, "Dismiss", p, false).clicked() {
                             dismiss = true;
                         }
@@ -9586,9 +9641,11 @@ if ($h -ne [IntPtr]::Zero) {{
             if reopen_now {
                 self.restore_session_or_newtab(ctx);
                 self.show_crash_recovery = false;
+                self.invalidate_webview_clip(400);
                 self.show_toast("Restored previous session");
             } else if dismiss {
                 self.show_crash_recovery = false;
+                self.invalidate_webview_clip(400);
             }
         }
 
@@ -10283,7 +10340,7 @@ if ($h -ne [IntPtr]::Zero) {{
                         ui.set_width(500.0);
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(format!("🔒 TLS Certificate: {}", cert.host))
+                                RichText::new(format!("TLS Certificate: {}", cert.host))
                                     .strong()
                                     .size(14.5)
                                     .color(p.text),
@@ -10539,11 +10596,41 @@ if ($h -ne [IntPtr]::Zero) {{
                 if self.settings.new_tab_mode == NewTabMode::Blank {
                     return None;
                 }
-                ScrollArea::vertical().show(ui, |ui| {
-                    ui.add_space(90.0);
+                ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    ui.add_space(76.0);
                     ui.vertical_centered(|ui| {
-                        ui.label(RichText::new("◆  SAMARIUM").size(36.0).strong().color(p.text));
-                        ui.add_space(4.0);
+                        // Brand header: real embedded Samarium logo + crisp wordmark (zero missing-glyph boxes)
+                        let logo_sz = 40.0_f32;
+                        let title_w = 248.0_f32;
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(title_w, logo_sz + 4.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.add_space(12.0);
+                                if let Some(tex) = &self.app_logo_tex {
+                                    let (lrect, _) = ui.allocate_exact_size(Vec2::splat(logo_sz), Sense::hover());
+                                    ui.painter().image(
+                                        tex.id(),
+                                        lrect,
+                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                        Color32::WHITE,
+                                    );
+                                } else {
+                                    let (lrect, _) = ui.allocate_exact_size(Vec2::splat(logo_sz), Sense::hover());
+                                    ui.painter().rect_filled(lrect, CornerRadius::same(10), p.accent);
+                                    ui.painter().text(
+                                        lrect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "Sm",
+                                        FontId::proportional(17.0),
+                                        p.shell_bg,
+                                    );
+                                }
+                                ui.add_space(12.0);
+                                ui.label(RichText::new("SAMARIUM").size(34.0).strong().color(p.text));
+                            },
+                        );
+                        ui.add_space(6.0);
                         ui.label(
                             RichText::new(format!(
                                 "Pure Rust Engine  •  Boa JS  •  {} Shield Rules  •  {} Blocked",
@@ -10553,9 +10640,9 @@ if ($h -ne [IntPtr]::Zero) {{
                             .size(12.5)
                             .color(p.text_muted),
                         );
-                        ui.add_space(26.0);
+                        ui.add_space(22.0);
 
-                        let search_w = (ui.available_width() * 0.56).clamp(320.0, 620.0);
+                        let search_w = (ui.available_width() * 0.44).clamp(300.0, 500.0);
                         let engine_name = self.search_engine().name();
                         let search_id = ui.id().with("newtab_search");
                         let focused = ctx.memory(|m| m.has_focus(search_id));
@@ -10566,32 +10653,35 @@ if ($h -ne [IntPtr]::Zero) {{
                                 if focused { 1.5_f32 } else { 1.0_f32 },
                                 if focused { p.accent } else { p.border },
                             ))
-                            .corner_radius(CornerRadius::same(14))
-                            .inner_margin(Margin::symmetric(16, 10))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::symmetric(14, 7))
                             .show(ui, |ui| {
-                                ui.set_width(search_w);
-                                ui.horizontal_centered(|ui| {
-                                    let (srect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                                    paint_search_icon(ui.painter(), srect.center(), p.text_muted);
-                                    ui.add_space(6.0);
-                                    let resp = ui.add_sized(
-                                        Vec2::new((search_w - 90.0).max(160.0), 26.0),
-                                        TextEdit::singleline(&mut self.newtab_query)
-                                            .id(search_id)
-                                            .frame(false)
-                                            .font(FontId::proportional(15.0))
-                                            .hint_text(format!("Search {engine_name} or type a URL…")),
-                                    );
-                                    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                                        let q = std::mem::take(&mut self.newtab_query);
-                                        if !q.trim().is_empty() {
-                                            nav = Some(q);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(search_w, 26.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        let (srect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                        paint_search_icon(ui.painter(), srect.center(), p.text_muted);
+                                        ui.add_space(6.0);
+                                        let resp = ui.add_sized(
+                                            Vec2::new((search_w - 110.0).max(160.0), 24.0),
+                                            TextEdit::singleline(&mut self.newtab_query)
+                                                .id(search_id)
+                                                .frame(false)
+                                                .font(FontId::proportional(14.0))
+                                                .hint_text(format!("Search {engine_name} or type a URL…")),
+                                        );
+                                        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                            let q = std::mem::take(&mut self.newtab_query);
+                                            if !q.trim().is_empty() {
+                                                nav = Some(q);
+                                            }
                                         }
-                                    }
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(RichText::new(engine_name).size(11.5).color(p.accent));
-                                    });
-                                });
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.label(RichText::new(engine_name).size(11.5).color(p.accent));
+                                        });
+                                    },
+                                );
                             });
 
                         ui.add_space(30.0);
@@ -10673,9 +10763,11 @@ if ($h -ne [IntPtr]::Zero) {{
                                         .corner_radius(CornerRadius::same(10))
                                         .inner_margin(Margin::same(12))
                                         .show(ui, |ui| {
-                                            ui.set_min_width(136.0);
-                                            ui.label(RichText::new("UTC CLOCK").size(10.0).strong().color(p.accent));
-                                            ui.label(RichText::new(format!("{hh:02}:{mm:02}")).size(22.0).strong().color(p.text));
+                                            ui.vertical(|ui| {
+                                                ui.set_min_width(120.0);
+                                                ui.label(RichText::new("UTC CLOCK").size(10.0).strong().color(p.accent));
+                                                ui.label(RichText::new(format!("{hh:02}:{mm:02}")).size(20.0).strong().color(p.text));
+                                            });
                                         });
                                 }
                                 if self.settings.newtab_show_shield {
@@ -10685,9 +10777,11 @@ if ($h -ne [IntPtr]::Zero) {{
                                         .corner_radius(CornerRadius::same(10))
                                         .inner_margin(Margin::same(12))
                                         .show(ui, |ui| {
-                                            ui.set_min_width(150.0);
-                                            ui.label(RichText::new("SHIELD TELEMETRY").size(10.0).strong().color(p.success));
-                                            ui.label(RichText::new(format!("{} Blocked", self.total_blocked)).size(16.0).strong().color(p.text));
+                                            ui.vertical(|ui| {
+                                                ui.set_min_width(140.0);
+                                                ui.label(RichText::new("SHIELD TELEMETRY").size(10.0).strong().color(p.success));
+                                                ui.label(RichText::new(format!("{} Blocked", self.total_blocked)).size(16.0).strong().color(p.text));
+                                            });
                                         });
                                 }
                                 if self.settings.newtab_show_bookmarks {
@@ -10699,13 +10793,18 @@ if ($h -ne [IntPtr]::Zero) {{
                                                 .corner_radius(CornerRadius::same(10))
                                                 .inner_margin(Margin::same(12))
                                                 .show(ui, |ui| {
-                                                    ui.set_min_width(180.0);
-                                                    ui.label(RichText::new("BOOKMARKS").size(10.0).strong().color(p.accent));
-                                                    for bm in bookmarks.iter().take(4) {
-                                                        if ui.link(truncate(&bm.title, 22)).clicked() {
-                                                            nav = Some(bm.url.clone());
+                                                    ui.vertical(|ui| {
+                                                        ui.set_min_width(170.0);
+                                                        ui.label(RichText::new("BOOKMARKS").size(10.0).strong().color(p.accent));
+                                                        if bookmarks.is_empty() {
+                                                            ui.label(RichText::new("No bookmarks yet").size(12.0).color(p.text_muted));
                                                         }
-                                                    }
+                                                        for bm in bookmarks.iter().take(4) {
+                                                            if ui.link(truncate(&bm.title, 22)).clicked() {
+                                                                nav = Some(bm.url.clone());
+                                                            }
+                                                        }
+                                                    });
                                                 });
                                         }
                                     }
@@ -10739,7 +10838,7 @@ if ($h -ne [IntPtr]::Zero) {{
                                     .hint_text("Enter direct file URL to download…")
                                     .desired_width(380.0),
                             );
-                            if pill_chip(ui, "⬇ Download", p, true).clicked()
+                            if pill_chip(ui, "↓ Download", p, true).clicked()
                                 && !self.download_url_input.trim().is_empty()
                             {
                                 let url = std::mem::take(&mut self.download_url_input);
@@ -11343,7 +11442,7 @@ if ($h -ne [IntPtr]::Zero) {{
                                                     truncate(&domain_from_url(&tab.url), 26),
                                                     status,
                                                     tab.blocked_count,
-                                                    if tab.audio_playing { "  •  🔊 Audio" } else { "" }
+                                                    if tab.audio_playing { "  •  ♪ Audio" } else { "" }
                                                 ))
                                                 .size(11.5)
                                                 .color(p.text_muted),
@@ -12378,7 +12477,7 @@ if ($h -ne [IntPtr]::Zero) {{
                             });
 
                             section_card(ui, "WORKSPACES: ACCENT THEME, ICON & AUTO-ROUTING", "Customize each workspace's icon, accent color, optional theme override, and domain rules.", &mut |ui| {
-                                let icons = ["◆", "⚡", "★", "⚙", "🔒", "●", "▲", "♥"];
+                                let icons = ["●", "★", "▲", "♥", "⚙", "♪", "+", "»"];
                                 let swatches: [[u8; 3]; 6] = [
                                     [99, 102, 241],
                                     [16, 185, 129],
@@ -12390,7 +12489,7 @@ if ($h -ne [IntPtr]::Zero) {{
                                 let mut ws_modified = false;
                                 for ws in &mut self.workspaces {
                                     ui.horizontal_wrapped(|ui| {
-                                        if pill_chip(ui, if ws.icon.is_empty() { "◆" } else { &ws.icon }, p, false).clicked() {
+                                        if pill_chip(ui, if ws.icon.is_empty() { "●" } else { &ws.icon }, p, false).clicked() {
                                             let cur = icons.iter().position(|&ic| ic == ws.icon).unwrap_or(0);
                                             ws.icon = icons[(cur + 1) % icons.len()].to_string();
                                             ws_modified = true;
@@ -12517,7 +12616,21 @@ if ($h -ne [IntPtr]::Zero) {{
                                 }
                             });
 
-                            section_card(ui, "ZOOM & TYPOGRAPHY", "Default page zoom level, base font size, and scrolling feel.", &mut |ui| {
+                            section_card(ui, "ZOOM & TYPOGRAPHY", "Dynamic per-inch screen (PPI) text scaling, UI zoom, default page zoom, and scrolling feel.", &mut |ui| {
+                                changed |= ui.checkbox(
+                                    &mut self.settings.auto_ppi_scaling,
+                                    format!(
+                                        "Dynamic Per-Inch Screen Text Scaling (Detected: ~{:.0} PPI • Active UI Scale: {:.0}%)",
+                                        self.detected_screen_ppi,
+                                        self.last_applied_ui_zoom * 100.0
+                                    ),
+                                ).changed();
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("UI & Text Scale Multiplier:").strong());
+                                    changed |= ui.add(egui::Slider::new(&mut self.settings.ui_scale_percent, 80..=150).suffix("%")).changed();
+                                });
+                                ui.add_space(6.0);
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new("Default Page Zoom:").strong());
                                     changed |= ui.add(egui::Slider::new(&mut self.settings.default_zoom_percent, 75..=150).suffix("%")).changed();
@@ -13208,13 +13321,22 @@ impl eframe::App for SamariumApp {
                 self.last_window_dpi = win32_desktop::get_window_dpi(hwnd);
             }
         }
-        // #138 Dynamic Per-Monitor DPI Rescaling check
+        // #138 Dynamic Per-Monitor DPI & Physical Per-Inch (PPI) Text Scaling
         if let Some(hwnd) = self.main_hwnd {
             let cur_dpi = win32_desktop::get_window_dpi(hwnd);
-            if cur_dpi != self.last_window_dpi {
+            let native_ppp = ctx.native_pixels_per_point().unwrap_or(1.0);
+            let (target_zoom, ppi) = win32_desktop::compute_dynamic_ui_scale(
+                hwnd,
+                native_ppp,
+                self.settings.auto_ppi_scaling,
+                self.settings.ui_scale_percent,
+            );
+            self.detected_screen_ppi = ppi;
+            if cur_dpi != self.last_window_dpi || (target_zoom - self.last_applied_ui_zoom).abs() > 0.005 {
                 self.last_window_dpi = cur_dpi;
-                self.last_wv_clip_px = -1;
-                self.last_wv_clip_right_px = -1;
+                self.last_applied_ui_zoom = target_zoom;
+                ctx.set_zoom_factor(target_zoom);
+                self.invalidate_webview_clip(400);
                 ctx.request_repaint();
             }
             // #123 Global Win+Alt+Space Quick-Search Bar trigger
@@ -13302,8 +13424,9 @@ impl eframe::App for SamariumApp {
         self.handle_mouse_gestures(ctx);
         self.handle_frameless_resize(ctx);
         self.render_stealth_top_bar(ctx);
-        self.render_top_utility_banners(ctx);
+        // Render left/right sidebar rail BEFORE top utility banners so banners never slide under the 52px rail
         self.render_left_sidebar(ctx);
+        self.render_top_utility_banners(ctx);
         self.render_sidebar_web_panel(ctx);
         self.render_pip_controls_bar(ctx);
         self.render_find_bar(ctx);
@@ -13539,25 +13662,48 @@ impl eframe::App for SamariumApp {
             || self.tab_context_menu.is_some();
 
         if !overlay_open && !self.frame_webview_slots.is_empty() {
+            // Convert egui zoomed coordinates back to OS logical coordinates so WebView2 aligns
+            // pixel-for-pixel at any dynamic PPI / UI zoom_factor!
+            let ui_zoom = ctx.zoom_factor().max(0.5);
             let slots: Vec<WebViewSlot<'_>> = self
                 .frame_webview_slots
                 .iter()
                 .map(|(tid, url, rect, zoom, container)| WebViewSlot {
                     tab_id: *tid,
                     url: url.as_str(),
-                    rect: *rect,
+                    rect: Rect::from_min_max(
+                        Pos2::new(rect.min.x * ui_zoom, rect.min.y * ui_zoom),
+                        Pos2::new(rect.max.x * ui_zoom, rect.max.y * ui_zoom),
+                    ),
                     zoom_percent: *zoom,
                     container: container.as_deref(),
                 })
                 .collect();
-            let errors = self.webview_host.sync_visible_views(&slots, frame);
+            let (errors, views_changed) = self.webview_host.sync_visible_views(&slots, frame);
             for (failed_tid, err) in errors {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == failed_tid) {
                     tab.use_webview2 = false;
                 }
                 self.show_toast(err);
             }
+            if views_changed {
+                self.invalidate_webview_clip(900);
+            }
+            let force_reclip = views_changed
+                || self
+                    .force_reclip_until
+                    .is_some_and(|until| Instant::now() < until);
+            if !force_reclip {
+                self.force_reclip_until = None;
+            } else {
+                // Keep pumping frames while WebView2 spawns async child HWNDs so clipping & sidebar never freeze
+                ctx.request_repaint_after(std::time::Duration::from_millis(33));
+            }
             if let Some(hwnd) = self.main_hwnd {
+                if views_changed && self.sidebar_hovered {
+                    // Prevent a newly created/activated WebView2 from stealing focus & mouse while clicking sidebar tabs
+                    reclaim_keyboard_focus(hwnd);
+                }
                 let extra_logical = if self.settings.sidebar_auto_collapse
                     && matches!(self.settings.tab_position, TabPosition::Left | TabPosition::Right)
                 {
@@ -13568,21 +13714,21 @@ impl eframe::App for SamariumApp {
                 let clip_px = (extra_logical * ctx.pixels_per_point()).round() as i32;
                 match self.settings.tab_position {
                     TabPosition::Left => {
-                        if clip_px != self.last_wv_clip_px {
+                        if force_reclip || clip_px != self.last_wv_clip_px {
                             clip_child_webviews_left(hwnd, clip_px);
                             self.last_wv_clip_px = clip_px;
                             self.last_wv_clip_right_px = 0;
                         }
                     }
                     TabPosition::Right => {
-                        if clip_px != self.last_wv_clip_right_px {
+                        if force_reclip || clip_px != self.last_wv_clip_right_px {
                             clip_child_webviews_right(hwnd, clip_px);
                             self.last_wv_clip_right_px = clip_px;
                             self.last_wv_clip_px = 0;
                         }
                     }
                     TabPosition::Top | TabPosition::Bottom => {
-                        if self.last_wv_clip_px != 0 || self.last_wv_clip_right_px != 0 {
+                        if force_reclip || self.last_wv_clip_px != 0 || self.last_wv_clip_right_px != 0 {
                             clip_child_webviews_left(hwnd, 0);
                             self.last_wv_clip_px = 0;
                             self.last_wv_clip_right_px = 0;

@@ -662,11 +662,11 @@ fn handle_connection(
             }),
         ),
         ("GET", "/tabs") => {
-            let snap = snapshot.lock().unwrap();
+            let snap = snapshot.lock().unwrap_or_else(|e| e.into_inner());
             ("200 OK", json!({ "tabs": snap.tabs }))
         }
         ("GET", "/page/text") => {
-            let snap = snapshot.lock().unwrap();
+            let snap = snapshot.lock().unwrap_or_else(|e| e.into_inner());
             (
                 "200 OK",
                 json!({
@@ -677,7 +677,7 @@ fn handle_connection(
             )
         }
         ("GET", "/page/links") => {
-            let snap = snapshot.lock().unwrap();
+            let snap = snapshot.lock().unwrap_or_else(|e| e.into_inner());
             ("200 OK", json!({ "links": snap.active_links }))
         }
         ("POST", "/open") => {
@@ -1176,7 +1176,7 @@ pub fn handle_mcp_jsonrpc_full(
 
             let outcome: McpToolReply = match tool_name {
                 "samarium_list_tabs" | "aether_list_tabs" => {
-                    let snap = snapshot.lock().unwrap();
+                    let snap = snapshot.lock().unwrap_or_else(|e| e.into_inner());
                     McpToolReply::Text(serde_json::to_string_pretty(&snap.tabs).unwrap_or_default())
                 }
                 "samarium_open_tab" | "aether_open_tab" => {
@@ -1226,14 +1226,14 @@ pub fn handle_mcp_jsonrpc_full(
                     await_reply(rrx, Duration::from_secs(6))
                 }
                 "samarium_get_page_content" | "aether_get_page_content" => {
-                    let snap = snapshot.lock().unwrap();
+                    let snap = snapshot.lock().unwrap_or_else(|e| e.into_inner());
                     McpToolReply::Text(format!(
                         "Title: {}\nURL: {}\n\n{}",
                         snap.active_title, snap.active_url, snap.active_text
                     ))
                 }
                 "samarium_get_page_links" | "aether_get_page_links" => {
-                    let snap = snapshot.lock().unwrap();
+                    let snap = snapshot.lock().unwrap_or_else(|e| e.into_inner());
                     McpToolReply::Text(
                         serde_json::to_string_pretty(&snap.active_links).unwrap_or_default(),
                     )

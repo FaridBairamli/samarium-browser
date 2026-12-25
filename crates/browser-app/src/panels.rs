@@ -228,8 +228,8 @@ pub fn render_devtools_panel(
                             for entry in console_logs {
                                 let (prefix, color) = match entry.level {
                                     ConsoleLevel::Log => ("›", p.text),
-                                    ConsoleLevel::Warn => ("⚠", Color32::from_rgb(250, 204, 21)),
-                                    ConsoleLevel::Error => ("×", Color32::from_rgb(248, 113, 113)),
+                                    ConsoleLevel::Warn => ("⚠", Color32::from_rgb(217, 119, 6)),
+                                    ConsoleLevel::Error => ("×", p.danger),
                                     ConsoleLevel::Result => ("←", p.accent),
                                 };
                                 ui.label(
@@ -593,7 +593,7 @@ pub fn render_right_drawer(
                     });
                 }
                 RightPanelTab::Notes => {
-                    if pill_chip(ui, "📎 Clip Active Page", p, true).clicked() {
+                    if pill_chip(ui, "+ Clip Active Page", p, true).clicked() {
                         action = Some(RightPanelAction::ClipActivePage);
                     }
                     ui.add_space(8.0);

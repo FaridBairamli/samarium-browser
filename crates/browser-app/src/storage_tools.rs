@@ -200,7 +200,8 @@ pub fn paint_sparkline(ui: &mut egui::Ui, samples: &[f32], size: Vec2, color: Co
     let max_val = samples
         .iter()
         .copied()
-        .fold(1.0_f32, f32::max);
+        .fold(1.0_f32, f32::max)
+        * 1.25;
     let inner = rect.shrink2(Vec2::new(4.0, 3.0));
     let step_x = inner.width() / ((samples.len() - 1) as f32).max(1.0);
     let pts: Vec<Pos2> = samples

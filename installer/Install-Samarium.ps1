@@ -8,14 +8,14 @@ param(
 
 $ErrorActionPreference = "Stop"
 $AppName = "Samarium Browser"
-$AppVersion = "2.0.0"
+$AppVersion = "2.1.0"
 $InstallDir = Join-Path $env:LOCALAPPDATA "Samarium"
 
 if ([string]::IsNullOrWhiteSpace($SourceExe)) {
     $candidates = @(
         (Join-Path $PSScriptRoot "samarium.exe"),
         "C:\Users\Farid\AppData\Local\aether-target\release\samarium.exe",
-        (Join-Path $PSScriptRoot "..\dist\Samarium-2.0.0-win64\samarium.exe")
+        (Join-Path $PSScriptRoot "..\dist\Samarium-2.1.0-win64\samarium.exe")
     )
     foreach ($c in $candidates) {
         if (Test-Path $c) { $SourceExe = $c; break }
